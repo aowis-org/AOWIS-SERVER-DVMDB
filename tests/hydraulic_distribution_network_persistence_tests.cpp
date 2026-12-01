@@ -1603,6 +1603,137 @@ void exerciseUuidV7SetMembershipMerges() {
     std::filesystem::remove_all(folder, ignored);
 }
 
+// Conflicts that only the COMBINATION of two valid branches creates name the
+// records involved and are resolved with whole-object choices:
+//  * a junction added on one branch uses a pattern the other branch deleted:
+//    restoring the pattern (source) or dropping the junction (target);
+//  * a tank's initial level raised on one branch and its maximum lowered
+//    below it on the other: a value-rule conflict of the tank itself.
+void exerciseUuidV7CombinationConflicts() {
+    const std::filesystem::path folder = tempDir();
+    const native::ProjectId project = native::ProjectId::generate();
+    NetworkHydraulicDistribution baseline = completeNetwork();
+    baseline.patterns_time.append(item<HydraulicPatternTime>(41));
+    baseline.nodes_tanks[0].water_level_minimum_m = 0.0;
+    baseline.nodes_tanks[0].water_level_initial_m = 5.0;
+    baseline.nodes_tanks[0].water_level_maximum_m = 10.0;
+    try {
+        native::Repository repository(folder);
+        const native::RevisionId raw = repository.createRootBranch(project, "main", commitMetadata());
+        const native::RevisionId base = hydraulic::saveHydraulicDistributionNetwork(
+            repository, project, "main", baseline, raw, commitMetadata());
+        const std::function<void(const std::string&)> fork = [&](const std::string& name) {
+            require(repository.createBranchAtRevision(project, name, "main", base) == base,
+                    "combination-conflict branch did not start at the base");
+        };
+        const QUuid patternId = uuid(41);
+        const QString patternText = patternId.toString(QUuid::WithoutBraces);
+        HydraulicNodeJunction user = item<HydraulicNodeJunction>(42);
+        HydraulicDemand demand;
+        demand.pattern_uuid = patternId;
+        user.demands.append(demand);
+
+        fork("pattern-deleted");
+        fork("pattern-used");
+        const native::RevisionId deleted = hydraulic::editHydraulicDistributionNetwork(
+            repository, project, "pattern-deleted", baseline.uuid,
+            {{patternId, std::nullopt}}, base, commitMetadata());
+        const native::RevisionId used = hydraulic::editHydraulicDistributionNetwork(
+            repository, project, "pattern-used", baseline.uuid,
+            {{user.uuid, hydraulic::HydraulicEntity{user}}}, base, commitMetadata());
+        hydraulic::HydraulicMergeSelections reference{deleted, used, {}, {}};
+        const std::uint64_t beforeConflict = repository.packSize();
+        const native::MergeResult dangling = hydraulic::mergeHydraulicBranches(
+            repository, project, "pattern-deleted", "pattern-used", reference, commitMetadata());
+        require(dangling.status == native::MergeStatus::Conflicts &&
+                dangling.conflicts.size() == 1 &&
+                dangling.conflicts.front().key == hydraulic::keyFromUuid(user.uuid) &&
+                dangling.conflicts.front().reason.find(patternText.toStdString()) != std::string::npos &&
+                repository.head(project, "pattern-deleted") == deleted &&
+                repository.packSize() == beforeConflict,
+                "a reference to a pattern deleted on the other branch was not a named conflict");
+
+        // Resolution 1: restore the pattern from the source branch.
+        hydraulic::HydraulicMergeSelections restore = reference;
+        restore.objects.push_back({patternId, hydraulic::HydraulicMergeSide::Source});
+        const native::MergeResult restored = hydraulic::mergeHydraulicBranches(
+            repository, project, "pattern-deleted", "pattern-used", restore, commitMetadata());
+        require(restored.status == native::MergeStatus::Merged && restored.resultHead,
+                "restoring a deleted pattern did not resolve the reference conflict");
+        NetworkHydraulicDistribution restoredExpected = baseline;
+        restoredExpected.nodes_junctions.append(user);
+        const std::optional<NetworkHydraulicDistribution> restoredNetwork =
+            hydraulic::loadHydraulicDistributionNetworkAtRevision(
+                repository, project, *restored.resultHead, baseline.uuid);
+        require(restoredNetwork.has_value(), "restored-pattern merge network missing");
+        compareNetworks(restoredExpected, *restoredNetwork);
+
+        // Resolution 2: keep the deletion and drop the source's new junction.
+        fork("pattern-deleted-2");
+        fork("pattern-used-2");
+        const native::RevisionId deleted2 = hydraulic::editHydraulicDistributionNetwork(
+            repository, project, "pattern-deleted-2", baseline.uuid,
+            {{patternId, std::nullopt}}, base, commitMetadata());
+        const native::RevisionId used2 = hydraulic::editHydraulicDistributionNetwork(
+            repository, project, "pattern-used-2", baseline.uuid,
+            {{user.uuid, hydraulic::HydraulicEntity{user}}}, base, commitMetadata());
+        hydraulic::HydraulicMergeSelections drop{deleted2, used2, {}, {}};
+        drop.objects.push_back({user.uuid, hydraulic::HydraulicMergeSide::Target});
+        const native::MergeResult dropped = hydraulic::mergeHydraulicBranches(
+            repository, project, "pattern-deleted-2", "pattern-used-2", drop, commitMetadata());
+        require(dropped.status == native::MergeStatus::Merged && dropped.resultHead,
+                "dropping the new junction did not resolve the reference conflict");
+        NetworkHydraulicDistribution droppedExpected = baseline;
+        droppedExpected.patterns_time.removeLast();
+        const std::optional<NetworkHydraulicDistribution> droppedNetwork =
+            hydraulic::loadHydraulicDistributionNetworkAtRevision(
+                repository, project, *dropped.resultHead, baseline.uuid);
+        require(droppedNetwork.has_value(), "dropped-junction merge network missing");
+        compareNetworks(droppedExpected, *droppedNetwork);
+
+        // Tank levels: each branch valid, the combination is not.
+        fork("tank-initial");
+        fork("tank-maximum");
+        HydraulicNodeTank raised = baseline.nodes_tanks[0];
+        raised.water_level_initial_m = 9.0;
+        HydraulicNodeTank lowered = baseline.nodes_tanks[0];
+        lowered.water_level_maximum_m = 8.0;
+        const native::RevisionId initialHead = hydraulic::editHydraulicDistributionNetwork(
+            repository, project, "tank-initial", baseline.uuid,
+            {{raised.uuid, hydraulic::HydraulicEntity{raised}}}, base, commitMetadata());
+        const native::RevisionId maximumHead = hydraulic::editHydraulicDistributionNetwork(
+            repository, project, "tank-maximum", baseline.uuid,
+            {{lowered.uuid, hydraulic::HydraulicEntity{lowered}}}, base, commitMetadata());
+        hydraulic::HydraulicMergeSelections levels{initialHead, maximumHead, {}, {}};
+        const native::MergeResult levelConflict = hydraulic::mergeHydraulicBranches(
+            repository, project, "tank-initial", "tank-maximum", levels, commitMetadata());
+        require(levelConflict.status == native::MergeStatus::Conflicts &&
+                levelConflict.conflicts.size() == 1 &&
+                levelConflict.conflicts.front().key == hydraulic::keyFromUuid(raised.uuid) &&
+                levelConflict.conflicts.front().reason.find("value rule") != std::string::npos,
+                "an invalid combination of tank levels was not a conflict of the tank");
+        levels.objects.push_back({raised.uuid, hydraulic::HydraulicMergeSide::Source});
+        const native::MergeResult levelMerge = hydraulic::mergeHydraulicBranches(
+            repository, project, "tank-initial", "tank-maximum", levels, commitMetadata());
+        require(levelMerge.status == native::MergeStatus::Merged && levelMerge.resultHead,
+                "a whole-object choice did not resolve the tank level conflict");
+        NetworkHydraulicDistribution levelExpected = baseline;
+        levelExpected.nodes_tanks[0] = lowered;
+        const std::optional<NetworkHydraulicDistribution> levelNetwork =
+            hydraulic::loadHydraulicDistributionNetworkAtRevision(
+                repository, project, *levelMerge.resultHead, baseline.uuid);
+        require(levelNetwork.has_value(), "tank-level merge network missing");
+        compareNetworks(levelExpected, *levelNetwork);
+        (void)repository.verifyRepository();
+    } catch (...) {
+        std::error_code ignored;
+        std::filesystem::remove_all(folder, ignored);
+        throw;
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(folder, ignored);
+}
+
 // UUIDv7 caller-pinned write qualification.
 // Even an empty edit must validate the caller's pinned branch tip before it
 // decides there is nothing to publish.
@@ -3227,6 +3358,7 @@ int main(int argc, char** argv) {
         exerciseUuidV7CoordinatedMembershipMerges();
         exerciseUuidV7MergeChoiceQualification();
         exerciseUuidV7SetMembershipMerges();
+        exerciseUuidV7CombinationConflicts();
         exerciseUuidV7CallerPinnedWrites();
         exerciseUuidV7ConcurrentSnapshots();
         exerciseUuidV7ChunkBoundaries();

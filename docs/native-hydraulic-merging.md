@@ -74,6 +74,28 @@ merged. It never applies automatically. Whole-object and field choices for the
 same UUID are mutually exclusive. Duplicate, stale, irrelevant and unused
 choices are rejected without writing objects.
 
+An object choice also applies to a UUID changed on **one branch only**
+(`MergeOptions::chooseOneSided`): choosing the unchanged side restores a
+record the other branch deleted, or drops a record the other branch added.
+This resolves conflicts that only the combination of two valid branches
+creates.
+
+### Conflicts created by the combination
+
+Each such conflict names the records involved, so the UI can offer the
+choices that resolve it:
+
+| Conflict (key, reason) | Resolve with |
+|---|---|
+| referrer, `merged record has an invalid reference target <uuid>` (a new or changed reference to a record the other branch deleted) | object choice restoring `<uuid>` from the side that kept it, or an object choice of the referrer dropping or reverting it |
+| deleted record, `merged deletion leaves a surviving incoming reference from <uuid>` | object choice keeping the deleted record |
+| entity, `combined field changes violate a value rule: <rule>` (each side valid, the field-merged entity not, e.g. a raised initial tank level with a lowered maximum) | object choice of either side for that entity |
+
+A rule between *different* entities broken only by the combination (for
+example a demand point assigned to a pipe end that the other branch rewired)
+is still reported by the complete candidate validation without a key; its
+message names the entity path.
+
 Choosing a deleted side means deletion. When a user explicitly selects a
 surviving entity that the other branch removed from membership, it stays a
 member of the network and collection where the **selected side** had it.

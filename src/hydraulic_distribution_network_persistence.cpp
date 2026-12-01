@@ -2428,20 +2428,32 @@ std::optional<std::string> reconcileHydraulicMembership(
     }
 }
 
-// Outgoing reference index of a canonical member payload of `kind`, exactly as
-// every writer stores it; nullopt for a payload that is not canonical.
-std::optional<std::vector<Key>> memberRecordReferences(std::uint16_t kind,
-                                                       const QByteArray& payload,
-                                                       const QUuid& uuid) {
-#define MEMBER_RECORD_REFERENCES(name, type, memberKind) \
+// A field-merged member: its outgoing reference index, exactly as every writer
+// stores it, and the first MODEL value-rule violation of the merged values
+// (empty when valid). Two individually valid sides can combine into invalid
+// values, for example a raised initial tank level with a lowered maximum.
+struct MergedMember {
+    std::vector<Key> references;
+    std::string valueIssue;
+};
+
+// nullopt for a payload that is not canonical.
+std::optional<MergedMember> inspectMergedMember(std::uint16_t kind, const QByteArray& payload,
+                                                const QUuid& uuid) {
+#define INSPECT_MERGED_MEMBER(name, type, memberKind) \
     if (kind == static_cast<std::uint16_t>(memberKind)) { \
         const std::optional<type> decoded = ModelCodec<type>::decode(payload); \
         if (!decoded || decoded->uuid != uuid || ModelCodec<type>::encode(*decoded) != payload) \
             return std::nullopt; \
-        return membershipReferences(HydraulicEntity{*decoded}); \
+        MergedMember member; \
+        member.references = membershipReferences(HydraulicEntity{*decoded}); \
+        const aowis::dvmdb::ModelValidationReport values = \
+            aowis::dvmdb::validateHydraulicEntityValues(*decoded); \
+        if (!values.valid()) member.valueIssue = values.summary().toStdString(); \
+        return member; \
     }
-    AOWIS_DVMDB_HYDRAULIC_COLLECTIONS(MEMBER_RECORD_REFERENCES)
-#undef MEMBER_RECORD_REFERENCES
+    AOWIS_DVMDB_HYDRAULIC_COLLECTIONS(INSPECT_MERGED_MEMBER)
+#undef INSPECT_MERGED_MEMBER
     return std::nullopt;
 }
 
@@ -2535,12 +2547,18 @@ MergeResolution resolveHydraulicRecord(const Key& key, const ModelRecord& base,
         return rejected;
     }
     if (merged->content.isEmpty()) return rejected;
-    const std::optional<std::vector<Key>> references =
-        memberRecordReferences(base.kind, merged->content, uuidFromKey(key));
-    if (!references) return rejected;
+    const std::optional<MergedMember> inspected =
+        inspectMergedMember(base.kind, merged->content, uuidFromKey(key));
+    if (!inspected) return rejected;
+    if (!inspected->valueIssue.empty()) {
+        // A conflict of this entity, not an anonymous candidate failure: a
+        // whole-object choice of either side resolves it.
+        rejected.reason = "combined field changes violate a value rule: " + inspected->valueIssue;
+        return rejected;
+    }
     ModelRecord record = target;
     record.payload = bytesFromQByteArray(merged->content);
-    record.references = *references;
+    record.references = inspected->references;
     return MergeResolution{std::move(record), {}};
 }
 
@@ -2588,6 +2606,11 @@ std::invoke_result_t<Callback, const MergeOptions&> mergeHydraulicWithChoices(
         consumedObjects.insert(conflict.key);
         return choice->second;
     };
+    // The same whole-object choices also apply to a UUID changed on one
+    // branch only: restoring a record the other branch deleted, or dropping
+    // an addition, resolves conflicts that only the combination creates
+    // ("merged record has an invalid reference target <uuid>").
+    options.chooseOneSided = options.chooseConflict;
     options.resolve = [&choices, &consumed, &domainResolver](const Key& key, const ModelRecord& base,
                                             const ModelRecord& targetRecord,
                                             const ModelRecord& sourceRecord) {

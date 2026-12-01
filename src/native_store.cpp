@@ -3256,6 +3256,11 @@ MergeResult Repository::mergeBranches(const ProjectId& project,
                             values.target, values.source, std::move(detail)});
                         continue;
                     }
+                    if (!resolution.reason.empty()) {
+                        result.conflicts.push_back(MergeConflict{item.first, values.base,
+                            values.target, values.source, std::move(resolution.reason)});
+                        continue;
+                    }
                 }
             }
             if (options.resolveConcurrentAddition && targetHead.modelIndexed &&
@@ -3278,8 +3283,17 @@ MergeResult Repository::mergeBranches(const ProjectId& project,
             }
             result.conflicts.push_back(MergeConflict{item.first, values.base,
                 values.target, values.source, "both branches changed the same UUID"});
-        } else if (values.target == values.base) {
-            selected.emplace(item.first, values.source);
+        } else {
+            // Changed on one branch only: take that side, unless an explicit
+            // choice overrides it (see MergeOptions::chooseOneSided). The
+            // candidate already holds the target's value.
+            std::optional<MergeChoiceSide> choice;
+            if (options.chooseOneSided && targetHead.modelIndexed)
+                choice = options.chooseOneSided(MergeConflict{item.first, values.base,
+                    values.target, values.source, "changed on one branch only"});
+            const bool takeSource = choice ? *choice == MergeChoiceSide::Source
+                                           : values.target == values.base;
+            if (takeSource) selected.emplace(item.first, values.source);
         }
     }
     // Validate explicit choices even when other conflicts remain unresolved.
@@ -3393,6 +3407,19 @@ MergeResult Repository::mergeBranches(const ProjectId& project,
             }
         }
     }
+    // Canonical 8-4-4-4-12 text of a UUID key, for conflict reasons that name
+    // the second record involved (the reference target or the referrer).
+    const std::function<std::string(const Key&)> keyText = [](const Key& key) {
+        constexpr char digits[] = "0123456789abcdef";
+        std::string text;
+        text.reserve(36);
+        for (std::size_t index = 0; index < key.size(); ++index) {
+            if (index == 4 || index == 6 || index == 8 || index == 10) text.push_back('-');
+            text.push_back(digits[key[index] >> 4]);
+            text.push_back(digits[key[index] & 0x0f]);
+        }
+        return text;
+    };
     if (targetHead.modelIndexed) {
         // Content-hash conflicts are not enough: an unrelated deletion may
         // invalidate references created independently on the other branch.
@@ -3411,7 +3438,7 @@ MergeResult Repository::mergeBranches(const ProjectId& project,
                         values == differences.end() ? std::nullopt : values->second.base,
                         values == differences.end() ? std::nullopt : values->second.target,
                         values == differences.end() ? std::nullopt : values->second.source,
-                        "merged record has an invalid reference target"});
+                        "merged record has an invalid reference target " + keyText(reference)});
                     break;
                 }
             }
@@ -3431,7 +3458,8 @@ MergeResult Repository::mergeBranches(const ProjectId& project,
                     values == differences.end() ? std::nullopt : values->second.base,
                     values == differences.end() ? std::nullopt : values->second.target,
                     values == differences.end() ? std::nullopt : values->second.source,
-                    "merged deletion leaves a surviving incoming reference"});
+                    "merged deletion leaves a surviving incoming reference from " +
+                        keyText(referrer)});
                 break;
             }
         }

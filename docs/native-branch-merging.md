@@ -69,7 +69,9 @@ HTTP: `POST /dvmdb/v1/projects/{id}/merges` (generic) and
 (`up_to_date`, `fast_forward`, `merged` or `conflicts`), `base`,
 `targetBefore`, `sourceHead`, `head` and `conflicts` (entity UUID, base,
 target and source record hashes, reason); `conflicts` is returned with HTTP
-409. The merge base is the unique lowest common ancestor. A criss-cross
+409. A reference conflict's reason names the second record involved (the
+missing reference target or the surviving referrer). Object choices
+(`objectChoices`) also apply to records changed on one branch only. The merge base is the unique lowest common ancestor. A criss-cross
 history with several independent lowest common ancestors is refused with a
 conflict ("multiple independent merge bases require recursive merging");
 recursive virtual merge bases are not implemented.

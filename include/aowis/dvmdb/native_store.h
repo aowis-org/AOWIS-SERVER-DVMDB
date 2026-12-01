@@ -124,6 +124,9 @@ struct MergeConflict {
 struct MergeResolution {
     std::optional<ModelRecord> record; // nullopt = unresolved
     std::vector<std::string> conflictingFields;
+    // Unresolved without a field conflict: why (for example, the combined
+    // fields break a value rule). Reported as the conflict reason.
+    std::string reason;
 };
 struct MergeCandidate {
     // Proposed merged snapshot, including pending additions/deletions.
@@ -140,6 +143,13 @@ struct MergeOptions {
     // records on a model-indexed branch, before field-level reconciliation.
     // Returning nullopt preserves the normal conflict/field resolver behavior.
     std::function<std::optional<MergeChoiceSide>(const MergeConflict&)> chooseConflict;
+    // Invoked for a model-indexed record changed on ONE branch only. A choice
+    // overrides the default (take the changed side): Source restores what the
+    // source has (for example a record the target deleted), Target keeps the
+    // target's value (for example drops a source addition). Used to resolve
+    // conflicts that only arise from combining both branches, such as a new
+    // reference to a record the other branch deleted.
+    std::function<std::optional<MergeChoiceSide>(const MergeConflict&)> chooseOneSided;
     std::function<MergeResolution(const Key&, const ModelRecord&, const ModelRecord&,
                                   const ModelRecord&)> resolve;
     // Explicit resolver for two independently added records with the SAME UUID
