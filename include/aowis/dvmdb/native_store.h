@@ -188,6 +188,13 @@ struct MergeOptions {
         const std::function<std::optional<ModelRecord>(const Key&)>& base,
         const std::function<std::optional<ModelRecord>(const Key&)>& target,
         const std::function<std::optional<ModelRecord>(const Key&)>& source)> reconcileWithBase;
+    // Criss-cross histories: fills the rules used to merge several lowest
+    // common ancestors into an in-memory VIRTUAL merge base (structural,
+    // record, concurrent-addition and reconcile callbacks). These rules must
+    // not apply any caller selection: a selection answers a conflict of the
+    // tips, not of their ancestors. Unset: ancestors that both changed a
+    // record leave it conflicted (an explicit choice is then required).
+    std::function<void(MergeOptions&)> configureBaseMerge;
     // Return a nonempty diagnostic on semantic failure. Invoked on divergent
     // candidate merges AND fast-forwards (against the immutable source tip)
     // before any object bytes or branch refs are written. Up-to-date merges

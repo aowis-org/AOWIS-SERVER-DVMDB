@@ -23,9 +23,27 @@ The merge engine validates revision ownership and complete two-parent ancestry.
 
 A successful merge updates only the **target** branch's committed HEAD;
 the source remains unchanged. The merge base comes from actual revision
-ancestry, not branch creation provenance or UUIDv7 time order. Recursive
-virtual merge bases are **not implemented**: a criss-cross history with
-several independent lowest common ancestors is refused (see API below).
+ancestry, not branch creation provenance or UUIDv7 time order.
+
+### Criss-cross histories: virtual merge base
+
+When two branches were merged into each other (or in other combinations),
+the tips can have several independent lowest common ancestors. Picking one
+of them as the base could silently undo an edit (an edit made on one
+ancestor and reverted on one tip would come back). Instead the merge uses a
+**virtual base**, like Git's recursive strategy: the ancestors are merged in
+memory, pairwise against their own merge base (recursively, nested at most
+32 levels), and that result is the base of the real three-way merge. The
+virtual base is never stored, published or reported (`base` is `null`).
+
+The ancestors are merged with the caller's domain rules but **without any
+caller selection** (`MergeOptions::configureBaseMerge`): a selection answers
+a conflict of the two tips, not of their ancestors. A record the ancestors
+themselves cannot reconcile is *conflicted*: whenever the two tips differ
+on it, the merge reports "the merge bases disagree on this record
+(criss-cross history)" and needs an explicit object choice; it is never
+resolved implicitly. Raw (not model-indexed) histories still refuse
+several merge bases.
 
 ## Hydraulic-domain safety
 
@@ -71,7 +89,6 @@ HTTP: `POST /dvmdb/v1/projects/{id}/merges` (generic) and
 target and source record hashes, reason); `conflicts` is returned with HTTP
 409. A reference conflict's reason names the second record involved (the
 missing reference target or the surviving referrer). Object choices
-(`objectChoices`) also apply to records changed on one branch only. The merge base is the unique lowest common ancestor. A criss-cross
-history with several independent lowest common ancestors is refused with a
-conflict ("multiple independent merge bases require recursive merging");
-recursive virtual merge bases are not implemented.
+(`objectChoices`) also apply to records changed on one branch only. The
+merge base is the unique lowest common ancestor, or a virtual base for a
+criss-cross history (`base` is then `null`, see above).

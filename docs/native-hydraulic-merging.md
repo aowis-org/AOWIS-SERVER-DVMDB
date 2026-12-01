@@ -158,8 +158,10 @@ unchanged. A source snapshot that is not model-indexed is rejected when a
 validator is supplied. **Up-to-date** results (equal heads or a source already
 incorporated in target history) are no-ops and deliberately do not revalidate
 the existing target. Explicit pinned heads and unused-selection checks still
-run before either result. This API does not implement recursive merge-base
-synthesis or unconstrained multi-object topology reconciliation. It never
-runs a solver.
+run before either result. A criss-cross history merges against a virtual
+base ([branch merging](native-branch-merging.md)); its ancestors are merged
+with the same hydraulic and annotation rules and an empty selection state.
+This API does not implement unconstrained multi-object topology
+reconciliation. It never runs a solver.
 Candidate-wide semantic validation still takes O(network size) and is not an
 indexed edit operation.

@@ -2982,6 +2982,22 @@ BranchCreationResult Repository::createBranchAtRevisionLocked(
     return BranchCreationResult{createdId, revision, sourceId, revision};
 }
 
+namespace {
+// The merge base as one three-way merge sees it: a stored tree plus in-memory
+// record overrides. A criss-cross history has several lowest common
+// ancestors; their recursive in-memory merge (a VIRTUAL base, never stored or
+// published) is represented this way. `objects` serves override records by
+// content hash. `conflicted` holds UUIDs the ancestors themselves could not
+// reconcile: the final merge never resolves those implicitly.
+struct MergeBaseView {
+    Hash root{};
+    bool modelIndexed = false;
+    std::map<Key, std::optional<Hash>> overrides;
+    std::map<Hash, ModelRecord> objects;
+    std::set<Key> conflicted;
+};
+} // namespace
+
 MergeResult Repository::mergeBranches(const ProjectId& project,
         std::string_view target, std::string_view source, const CommitMetadata& metadata,
         std::optional<RevisionId> expectedTarget, std::optional<RevisionId> expectedSource,
@@ -3158,35 +3174,303 @@ MergeResult Repository::mergeBranches(const ProjectId& project,
     std::vector<RevisionId> lowest;
     for (const RevisionId& candidate : commonFrontier)
         if (!dominated.contains(candidate)) lowest.push_back(candidate);
-    require(Err::Conflict, lowest.size() == 1,
-            "multiple independent merge bases require recursive merging");
-    const RevisionRecord& base = fetch(lowest.front());
-    result.base = base.id;
+
+    // ---- Merge base: one stored revision, or a VIRTUAL base ----------------
+    // With several independent lowest common ancestors (criss-cross history)
+    // the base is their recursive in-memory merge, like Git's recursive
+    // strategy: the ancestors are merged pairwise against their own merge base
+    // with the caller's domain rules but WITHOUT any caller selection
+    // (MergeOptions::configureBaseMerge). Picking one ancestor instead could
+    // silently undo an edit; a record the ancestors cannot reconcile stays
+    // "conflicted" and needs an explicit choice whenever the tips differ on it.
+    using ValuePair = std::pair<std::optional<Hash>, std::optional<Hash>>;
+    const std::function<std::optional<Hash>(const MergeBaseView&, const Key&)> valueAt =
+        [this](const MergeBaseView& view, const Key& key) -> std::optional<Hash> {
+            const std::map<Key, std::optional<Hash>>::const_iterator found = view.overrides.find(key);
+            if (found != view.overrides.end()) return found->second;
+            return lookup(view.root, key);
+        };
+    const std::function<ModelRecord(const MergeBaseView&, const Hash&)> recordAt =
+        [this](const MergeBaseView& view, const Hash& hash) -> ModelRecord {
+            const std::map<Hash, ModelRecord>::const_iterator found = view.objects.find(hash);
+            if (found != view.objects.end()) return found->second;
+            const Bytes envelope = load(hash);
+            require(Err::Corruption, !envelope.empty() && envelope.front() == 'V',
+                    "invalid model envelope in merge");
+            return decodeModelRecord(Bytes(envelope.begin() + 1, envelope.end()));
+        };
+    const std::function<MergeBaseView(const RevisionId&)> storedView =
+        [&fetch](const RevisionId& id) -> MergeBaseView {
+            const RevisionRecord& record = fetch(id);
+            MergeBaseView view;
+            view.root = record.root;
+            view.modelIndexed = record.modelIndexed;
+            return view;
+        };
+    // Records whose value differs between two views: (from, to) per UUID.
+    const std::function<std::map<Key, ValuePair>(const MergeBaseView&, const MergeBaseView&)>
+        viewDifferences = [this, &valueAt](const MergeBaseView& from, const MergeBaseView& to) {
+            std::vector<Difference> raw;
+            diffHashes(from.root, to.root, raw);
+            std::map<Key, ValuePair> changes;
+            for (const Difference& difference : raw)
+                changes.insert_or_assign(difference.key, ValuePair{difference.before, difference.after});
+            for (const MergeBaseView* view : {&from, &to}) {
+                for (const std::pair<const Key, std::optional<Hash>>& entry : view->overrides) {
+                    const std::optional<Hash> before = valueAt(from, entry.first);
+                    const std::optional<Hash> after = valueAt(to, entry.first);
+                    if (before == after) changes.erase(entry.first);
+                    else changes.insert_or_assign(entry.first, ValuePair{before, after});
+                }
+            }
+            return changes;
+        };
+    // Lowest common ancestors of a set of revisions and one more revision.
+    const std::function<std::vector<RevisionId>(const std::vector<RevisionId>&, const RevisionId&)>
+        lowestCommon = [&fetch, &traverse](const std::vector<RevisionId>& lefts,
+                                           const RevisionId& right) {
+            std::set<RevisionId> leftAncestors;
+            std::vector<RevisionId> walk(lefts.begin(), lefts.end());
+            traverse(walk, leftAncestors);
+            std::set<RevisionId> frontier;
+            std::set<RevisionId> visited;
+            walk.assign(1, right);
+            while (!walk.empty()) {
+                const RevisionId current = walk.back();
+                walk.pop_back();
+                if (!visited.insert(current).second) continue;
+                if (leftAncestors.contains(current)) {
+                    frontier.insert(current);
+                    continue;
+                }
+                require(Err::LimitExceeded, visited.size() <= 250000, "merge ancestry limit exceeded");
+                for (const RevisionParent& parent : fetch(current).parents) walk.push_back(parent.id);
+            }
+            std::set<RevisionId> covered;
+            if (frontier.size() > 1) {
+                std::set<RevisionId> seen;
+                for (const RevisionId& candidate : frontier) {
+                    walk.clear();
+                    for (const RevisionParent& parent : fetch(candidate).parents)
+                        walk.push_back(parent.id);
+                    while (!walk.empty()) {
+                        const RevisionId current = walk.back();
+                        walk.pop_back();
+                        if (!seen.insert(current).second) continue;
+                        if (frontier.contains(current)) covered.insert(current);
+                        for (const RevisionParent& parent : fetch(current).parents)
+                            walk.push_back(parent.id);
+                    }
+                }
+            }
+            std::vector<RevisionId> lowestOnes;
+            for (const RevisionId& candidate : frontier)
+                if (!covered.contains(candidate)) lowestOnes.push_back(candidate);
+            return lowestOnes;
+        };
+    // Three-way merge of two views against their merge base, in memory, with
+    // the base-merge rules. Unreconcilable records keep the left value and
+    // become conflicted; nothing is validated or published here.
+    const std::function<MergeBaseView(const MergeOptions&, const MergeBaseView&,
+                                      const MergeBaseView&, const MergeBaseView&)> mergeViews =
+        [this, &valueAt, &recordAt, &viewDifferences](const MergeOptions& rules,
+            const MergeBaseView& ancestor, const MergeBaseView& left, const MergeBaseView& right) {
+            MergeBaseView merged = left;
+            merged.objects.insert(ancestor.objects.begin(), ancestor.objects.end());
+            merged.objects.insert(right.objects.begin(), right.objects.end());
+            merged.conflicted.insert(ancestor.conflicted.begin(), ancestor.conflicted.end());
+            merged.conflicted.insert(right.conflicted.begin(), right.conflicted.end());
+            const std::function<std::optional<ModelRecord>(const std::optional<Hash>&)> decode =
+                [&recordAt, &merged](const std::optional<Hash>& hash) -> std::optional<ModelRecord> {
+                    if (!hash) return std::nullopt;
+                    return recordAt(merged, *hash);
+                };
+            std::map<Key, std::array<std::optional<Hash>, 3>> differing; // ancestor, left, right
+            for (const std::pair<const Key, ValuePair>& entry : viewDifferences(ancestor, left))
+                differing[entry.first] = {entry.second.first, entry.second.second,
+                                          valueAt(right, entry.first)};
+            for (const std::pair<const Key, ValuePair>& entry : viewDifferences(ancestor, right))
+                differing[entry.first] = {entry.second.first, valueAt(left, entry.first),
+                                          entry.second.second};
+            std::map<Key, std::optional<ModelRecord>> records; // in-memory results
+            for (const std::pair<const Key, std::array<std::optional<Hash>, 3>>& item : differing) {
+                const std::optional<Hash>& ancestorValue = item.second[0];
+                const std::optional<Hash>& leftValue = item.second[1];
+                const std::optional<Hash>& rightValue = item.second[2];
+                if (leftValue == rightValue || rightValue == ancestorValue) continue;
+                if (leftValue == ancestorValue) {
+                    merged.overrides.insert_or_assign(item.first, rightValue);
+                    continue;
+                }
+                const std::optional<ModelRecord> ancestorRecord = decode(ancestorValue);
+                const std::optional<ModelRecord> leftRecord = decode(leftValue);
+                const std::optional<ModelRecord> rightRecord = decode(rightValue);
+                if (rules.resolveStructural) {
+                    MergeResolution resolution = rules.resolveStructural(
+                        item.first, ancestorRecord, leftRecord, rightRecord);
+                    if (resolution.record && resolution.conflictingFields.empty() &&
+                        resolution.reason.empty()) {
+                        records.insert_or_assign(item.first, std::move(resolution.record));
+                        continue;
+                    }
+                }
+                if (rules.resolve && ancestorRecord && leftRecord && rightRecord &&
+                    ancestorRecord->kind == leftRecord->kind && leftRecord->kind == rightRecord->kind) {
+                    MergeResolution resolution = rules.resolve(
+                        item.first, *ancestorRecord, *leftRecord, *rightRecord);
+                    if (resolution.record && resolution.conflictingFields.empty() &&
+                        resolution.reason.empty() && resolution.record->kind == leftRecord->kind) {
+                        records.insert_or_assign(item.first, std::move(resolution.record));
+                        continue;
+                    }
+                }
+                if (rules.resolveConcurrentAddition && !ancestorRecord && leftRecord && rightRecord &&
+                    leftRecord->kind == rightRecord->kind) {
+                    MergeResolution resolution = rules.resolveConcurrentAddition(
+                        item.first, *leftRecord, *rightRecord);
+                    if (resolution.record && resolution.conflictingFields.empty() &&
+                        resolution.reason.empty() && resolution.record->kind == leftRecord->kind) {
+                        records.insert_or_assign(item.first, std::move(resolution.record));
+                        continue;
+                    }
+                }
+                merged.conflicted.insert(item.first);
+            }
+            if (rules.reconcile || rules.reconcileWithBase) {
+                const std::function<std::optional<ModelRecord>(const Key&)> readAncestor =
+                    [&valueAt, &decode, &ancestor](const Key& key) { return decode(valueAt(ancestor, key)); };
+                const std::function<std::optional<ModelRecord>(const Key&)> readLeft =
+                    [&valueAt, &decode, &left](const Key& key) { return decode(valueAt(left, key)); };
+                const std::function<std::optional<ModelRecord>(const Key&)> readRight =
+                    [&valueAt, &decode, &right](const Key& key) { return decode(valueAt(right, key)); };
+                const std::function<std::optional<ModelRecord>(const Key&)> readCandidate =
+                    [&records, &valueAt, &decode, &merged](const Key& key) -> std::optional<ModelRecord> {
+                        const std::map<Key, std::optional<ModelRecord>>::const_iterator found =
+                            records.find(key);
+                        if (found != records.end()) return found->second;
+                        return decode(valueAt(merged, key));
+                    };
+                const MergeCandidate candidate{
+                    readCandidate,
+                    [this, &merged, &records, &decode](
+                        const std::function<void(const Key&, const ModelRecord&)>& visitor) {
+                        std::vector<std::pair<Key, Hash>> stored;
+                        listHashes(merged.root, stored);
+                        std::map<Key, std::optional<Hash>> values;
+                        for (const std::pair<Key, Hash>& entry : stored)
+                            values.emplace(entry.first, entry.second);
+                        for (const std::pair<const Key, std::optional<Hash>>& entry : merged.overrides)
+                            values.insert_or_assign(entry.first, entry.second);
+                        for (const std::pair<const Key, std::optional<ModelRecord>>& entry : records)
+                            values.erase(entry.first);
+                        std::map<Key, std::optional<Hash>>::const_iterator value = values.begin();
+                        std::map<Key, std::optional<ModelRecord>>::const_iterator record = records.begin();
+                        while (value != values.end() || record != records.end()) {
+                            if (record == records.end() ||
+                                (value != values.end() && value->first < record->first)) {
+                                if (value->second) {
+                                    const std::optional<ModelRecord> decoded = decode(value->second);
+                                    visitor(value->first, *decoded);
+                                }
+                                ++value;
+                            } else {
+                                if (record->second) visitor(record->first, *record->second);
+                                ++record;
+                            }
+                        }
+                    }
+                };
+                const std::function<void(const Key&, std::optional<ModelRecord>)> set =
+                    [&records](const Key& key, std::optional<ModelRecord> record) {
+                        records.insert_or_assign(key, std::move(record));
+                    };
+                if (rules.reconcile) {
+                    const std::optional<std::string> error =
+                        rules.reconcile(candidate, set, readLeft, readRight);
+                    require(Err::Conflict, !error,
+                            "cannot merge the merge bases of a criss-cross history: " + error.value_or(""));
+                }
+                if (rules.reconcileWithBase) {
+                    const std::optional<std::string> error =
+                        rules.reconcileWithBase(candidate, set, readAncestor, readLeft, readRight);
+                    require(Err::Conflict, !error,
+                            "cannot merge the merge bases of a criss-cross history: " + error.value_or(""));
+                }
+            }
+            for (std::pair<const Key, std::optional<ModelRecord>>& entry : records) {
+                if (!entry.second) {
+                    merged.overrides.insert_or_assign(entry.first, std::nullopt);
+                    continue;
+                }
+                Bytes stored{'V'};
+                const Bytes encoded = encodeModelRecord(*entry.second);
+                stored.insert(stored.end(), encoded.begin(), encoded.end());
+                const Hash hash = sha256(stored);
+                merged.objects.insert_or_assign(hash, *entry.second);
+                merged.overrides.insert_or_assign(entry.first, hash);
+            }
+            return merged;
+        };
+    // Recursive virtual base of several independent lowest common ancestors.
+    std::function<MergeBaseView(const std::vector<RevisionId>&, unsigned)> mergeBaseOf;
+    mergeBaseOf = [&](const std::vector<RevisionId>& ancestors, unsigned depth) -> MergeBaseView {
+        require(Err::LimitExceeded, depth <= 32, "criss-cross merge bases are nested too deeply");
+        MergeBaseView merged = storedView(ancestors.front());
+        if (ancestors.size() == 1) return merged;
+        MergeOptions rules;
+        if (options.configureBaseMerge) options.configureBaseMerge(rules);
+        std::vector<RevisionId> included{ancestors.front()};
+        for (std::size_t index = 1; index < ancestors.size(); ++index) {
+            const std::vector<RevisionId> inner = lowestCommon(included, ancestors[index]);
+            require(Err::Conflict, !inner.empty(), "merge bases have no common revision ancestor");
+            const MergeBaseView innerView = mergeBaseOf(inner, depth + 1);
+            const MergeBaseView next = storedView(ancestors[index]);
+            require(Err::InvalidInput, merged.modelIndexed && next.modelIndexed &&
+                    (innerView.modelIndexed || isZero(innerView.root)),
+                    "a virtual merge base needs model-indexed revisions");
+            merged = mergeViews(rules, innerView, merged, next);
+            included.push_back(ancestors[index]);
+        }
+        return merged;
+    };
+
+    MergeBaseView baseView;
+    if (lowest.size() == 1) {
+        baseView = storedView(lowest.front());
+        result.base = lowest.front();
+    } else {
+        require(Err::Conflict, targetHead.modelIndexed && sourceHead.modelIndexed,
+                "multiple independent merge bases require model-indexed histories");
+        baseView = mergeBaseOf(lowest, 0);
+        result.base = std::nullopt; // virtual: no single stored revision
+    }
     require(Err::InvalidInput, targetHead.modelIndexed == sourceHead.modelIndexed &&
-            (base.modelIndexed == targetHead.modelIndexed ||
-             (!base.modelIndexed && isZero(base.root) && targetHead.modelIndexed)),
+            (baseView.modelIndexed == targetHead.modelIndexed ||
+             (!baseView.modelIndexed && isZero(baseView.root) && targetHead.modelIndexed)),
             "incompatible raw and model histories");
 
-    std::vector<Difference> targetDiff;
-    std::vector<Difference> sourceDiff;
-    diffHashes(base.root, targetHead.root, targetDiff);
-    diffHashes(base.root, sourceHead.root, sourceDiff);
+    MergeBaseView targetView;
+    targetView.root = targetHead.root;
+    targetView.modelIndexed = targetHead.modelIndexed;
+    MergeBaseView sourceView;
+    sourceView.root = sourceHead.root;
+    sourceView.modelIndexed = sourceHead.modelIndexed;
     struct Values {
         std::optional<Hash> base;
         std::optional<Hash> target;
         std::optional<Hash> source;
     };
     std::map<Key, Values> differences;
-    for (const Difference& change : targetDiff) {
-        differences.emplace(change.key, Values{change.before, change.after, change.before});
-    }
-    for (const Difference& change : sourceDiff) {
-        std::map<Key, Values>::iterator existing = differences.find(change.key);
+    for (const std::pair<const Key, ValuePair>& change : viewDifferences(baseView, targetView))
+        differences.emplace(change.first, Values{change.second.first, change.second.second,
+                                                 change.second.first});
+    for (const std::pair<const Key, ValuePair>& change : viewDifferences(baseView, sourceView)) {
+        std::map<Key, Values>::iterator existing = differences.find(change.first);
         if (existing == differences.end()) {
-            differences.emplace(change.key,
-                                Values{change.before, change.before, change.after});
+            differences.emplace(change.first, Values{change.second.first, change.second.first,
+                                                     change.second.second});
         } else {
-            existing->second.source = change.after;
+            existing->second.source = change.second.second;
         }
     }
     std::map<Key, std::optional<Hash>> selected;
@@ -3197,6 +3481,22 @@ MergeResult Repository::mergeBranches(const ProjectId& project,
     for (const std::pair<const Key, Values>& item : differences) {
         const Values& values = item.second;
         if (values.target == values.source) continue;
+        if (baseView.conflicted.contains(item.first)) {
+            // The ancestors of a criss-cross history disagree on this record
+            // and the tips differ: never resolved implicitly.
+            const MergeConflict conflict{item.first, values.base, values.target, values.source,
+                "the merge bases disagree on this record (criss-cross history)"};
+            if (options.chooseConflict && targetHead.modelIndexed) {
+                const std::optional<MergeChoiceSide> choice = options.chooseConflict(conflict);
+                if (choice) {
+                    selected.emplace(item.first, *choice == MergeChoiceSide::Source
+                        ? values.source : values.target);
+                    continue;
+                }
+            }
+            result.conflicts.push_back(conflict);
+            continue;
+        }
         if (values.target != values.base && values.source != values.base) {
             if (options.chooseConflict && targetHead.modelIndexed) {
                 const MergeConflict conflict{item.first, values.base, values.target,
@@ -3213,13 +3513,10 @@ MergeResult Repository::mergeBranches(const ProjectId& project,
             }
             if (options.resolveStructural && targetHead.modelIndexed) {
                 const std::function<std::optional<ModelRecord>(const std::optional<Hash>&)>
-                    decodeAt = [this](const std::optional<Hash>& hash)
+                    decodeAt = [&recordAt, &baseView](const std::optional<Hash>& hash)
                         -> std::optional<ModelRecord> {
                     if (!hash) return std::nullopt;
-                    const Bytes envelope = load(*hash);
-                    require(Err::Corruption, !envelope.empty() && envelope.front() == 'V',
-                            "invalid model envelope in structural merge");
-                    return decodeModelRecord(Bytes(envelope.begin() + 1, envelope.end()));
+                    return recordAt(baseView, *hash); // virtual base records included
                 };
                 MergeResolution resolution = options.resolveStructural(item.first,
                     decodeAt(values.base), decodeAt(values.target), decodeAt(values.source));
@@ -3228,14 +3525,10 @@ MergeResult Repository::mergeBranches(const ProjectId& project,
                     continue;
                 }
             }
-            if (options.resolve && targetHead.modelIndexed && base.modelIndexed &&
+            if (options.resolve && targetHead.modelIndexed && baseView.modelIndexed &&
                 values.base && values.target && values.source) {
-                const auto decodeAt = [this](const Hash& hash) {
-                    const Bytes envelope = load(hash);
-                    require(Err::Corruption, !envelope.empty() && envelope.front() == 'V',
-                            "invalid model envelope in merge conflict");
-                    return decodeModelRecord(Bytes(envelope.begin() + 1, envelope.end()));
-                };
+                const std::function<ModelRecord(const Hash&)> decodeAt =
+                    [&recordAt, &baseView](const Hash& hash) { return recordAt(baseView, hash); };
                 const ModelRecord original = decodeAt(*values.base);
                 const ModelRecord left = decodeAt(*values.target);
                 const ModelRecord right = decodeAt(*values.source);
@@ -3395,8 +3688,10 @@ MergeResult Repository::mergeBranches(const ProjectId& project,
         }
         if (options.reconcileWithBase) {
             const std::function<std::optional<ModelRecord>(const Key&)> readBase =
-                [&readSnapshot, &base](const Key& key) {
-                    return readSnapshot(base.root, key);
+                [&valueAt, &recordAt, &baseView](const Key& key) -> std::optional<ModelRecord> {
+                    const std::optional<Hash> hash = valueAt(baseView, key);
+                    if (!hash) return std::nullopt;
+                    return recordAt(baseView, *hash);
                 };
             if (const std::optional<std::string> error =
                 options.reconcileWithBase(candidate, set, readBase, readTarget, readSource)) {

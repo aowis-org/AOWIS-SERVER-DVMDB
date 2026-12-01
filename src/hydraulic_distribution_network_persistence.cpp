@@ -24,6 +24,7 @@
 #include <iterator>
 #include <set>
 #include <map>
+#include <memory>
 #include <type_traits>
 #include <stdexcept>
 #include <utility>
@@ -2562,48 +2563,25 @@ MergeResolution resolveHydraulicRecord(const Key& key, const ModelRecord& base,
     return MergeResolution{std::move(record), {}};
 }
 
-// Shared canonical hydraulic merge machinery: identical behavior for SHA and
-// UUIDv7 revision identities. All captured selection state remains live until
-// the repository finishes invoking the pure resolution callbacks.
-template<typename Callback>
-std::invoke_result_t<Callback, const MergeOptions&> mergeHydraulicWithChoices(
-        const std::vector<HydraulicFieldChoice>& fields,
-        const std::vector<HydraulicObjectChoice>& objects, Callback invoke,
-        const std::function<void(MergeOptions&)>& configure,
-        const DomainMergeResolver& domainResolver) {
-    // Build an immutable lookup before entering the Repository's merge lock.
-    // A duplicate (UUID, field) is rejected rather than choosing an arbitrary
-    // last-write-wins interpretation of the user's instructions.
+// Caller selections of one hydraulic merge and their consumption. Shared by
+// every callback of that merge; the base merges of a criss-cross history get
+// their own EMPTY state (see configureBaseMerge below).
+struct HydraulicSelectionState {
     std::map<Key, QMap<QString, bool>> choices;
-    for (const HydraulicFieldChoice& choice : fields) {
-        if (choice.entityUuid.isNull() || choice.field.isEmpty())
-            throw StorageError(StorageErrorKind::InvalidInput, "merge choice needs a non-null UUID and field name");
-        const Key key = keyFromUuid(choice.entityUuid);
-        QMap<QString, bool>& perEntity = choices[key];
-        if (perEntity.contains(choice.field))
-            throw StorageError(StorageErrorKind::InvalidInput, "duplicate merge choice: " + choice.field.toStdString());
-        perEntity.insert(choice.field, choice.side == HydraulicMergeSide::Source);
-    }
     std::map<Key, MergeChoiceSide> objectChoices;
-    for (const HydraulicObjectChoice& choice : objects) {
-        if (choice.entityUuid.isNull())
-            throw StorageError(StorageErrorKind::InvalidInput, "merge object choice needs a non-null UUID");
-        const Key key = keyFromUuid(choice.entityUuid);
-        if (choices.contains(key))
-            throw StorageError(StorageErrorKind::InvalidInput, "cannot select both object and fields for one UUID");
-        if (!objectChoices.emplace(key, choice.side == HydraulicMergeSide::Source
-                                     ? MergeChoiceSide::Source : MergeChoiceSide::Target).second)
-            throw StorageError(StorageErrorKind::InvalidInput, "duplicate merge object choice");
-    }
     std::set<Key> consumed;
     std::set<Key> consumedObjects;
-    MergeOptions options;
-    options.chooseConflict = [&objectChoices, &consumedObjects](const MergeConflict& conflict)
+};
+
+void configureHydraulicMerge(MergeOptions& options,
+                             const std::shared_ptr<HydraulicSelectionState>& state,
+                             const DomainMergeResolver& domainResolver) {
+    options.chooseConflict = [state](const MergeConflict& conflict)
         -> std::optional<MergeChoiceSide> {
         const std::map<Key, MergeChoiceSide>::const_iterator choice =
-            objectChoices.find(conflict.key);
-        if (choice == objectChoices.end()) return std::nullopt;
-        consumedObjects.insert(conflict.key);
+            state->objectChoices.find(conflict.key);
+        if (choice == state->objectChoices.end()) return std::nullopt;
+        state->consumedObjects.insert(conflict.key);
         return choice->second;
     };
     // The same whole-object choices also apply to a UUID changed on one
@@ -2611,23 +2589,24 @@ std::invoke_result_t<Callback, const MergeOptions&> mergeHydraulicWithChoices(
     // an addition, resolves conflicts that only the combination creates
     // ("merged record has an invalid reference target <uuid>").
     options.chooseOneSided = options.chooseConflict;
-    options.resolve = [&choices, &consumed, &domainResolver](const Key& key, const ModelRecord& base,
-                                            const ModelRecord& targetRecord,
-                                            const ModelRecord& sourceRecord) {
-        const std::map<Key, QMap<QString, bool>>::const_iterator match = choices.find(key);
+    options.resolve = [state, domainResolver](const Key& key, const ModelRecord& base,
+                                              const ModelRecord& targetRecord,
+                                              const ModelRecord& sourceRecord) {
+        const std::map<Key, QMap<QString, bool>>::const_iterator match = state->choices.find(key);
         const QMap<QString, bool> empty;
-        const QMap<QString, bool>& fieldChoices = match == choices.end() ? empty : match->second;
+        const QMap<QString, bool>& fieldChoices =
+            match == state->choices.end() ? empty : match->second;
         if (domainResolver) {
             std::optional<MergeResolution> handled =
                 domainResolver(key, base, targetRecord, sourceRecord, fieldChoices);
             if (handled) {
-                if (match != choices.end()) consumed.insert(key);
+                if (match != state->choices.end()) state->consumed.insert(key);
                 return std::move(*handled);
             }
         }
         MergeResolution result = resolveHydraulicRecord(key, base, targetRecord,
                                                         sourceRecord, fieldChoices);
-        if (match != choices.end()) consumed.insert(key);
+        if (match != state->choices.end()) state->consumed.insert(key);
         return result;
     };
     // Chunks are rebuilt by reconcileHydraulicMembership(); any concurrent
@@ -2637,22 +2616,66 @@ std::invoke_result_t<Callback, const MergeOptions&> mergeHydraulicWithChoices(
                                             const ModelRecord& sourceRecord) {
         return resolveHydraulicStructure(key, std::nullopt, targetRecord, sourceRecord);
     };
-    options.checkSelections = [&choices, &consumed, &objectChoices, &consumedObjects]()
-        -> std::optional<std::string> {
-        if (choices.size() != consumed.size())
+    options.checkSelections = [state]() -> std::optional<std::string> {
+        if (state->choices.size() != state->consumed.size())
             return std::string("merge contains unused or inapplicable field choices");
-        if (objectChoices.size() != consumedObjects.size())
+        if (state->objectChoices.size() != state->consumedObjects.size())
             return std::string("merge contains unused or inapplicable object choices");
         return std::nullopt;
     };
-    options.reconcileWithBase = [&objectChoices](
+    options.reconcileWithBase = [state](
         const MergeCandidate& candidate, const CandidateSetter& set,
         const CandidateReader& ancestorReader, const CandidateReader& targetReader,
         const CandidateReader& sourceReader) {
         return reconcileHydraulicMembership(candidate, set, ancestorReader, targetReader,
-                                            sourceReader, objectChoices);
+                                            sourceReader, state->objectChoices);
     };
     options.validate = annotations::validateAnnotationSnapshot;
+}
+
+// Shared canonical hydraulic merge machinery: identical behavior for SHA and
+// UUIDv7 revision identities. The selection state lives in a shared_ptr owned
+// by the callbacks, so it stays valid while the repository invokes them.
+template<typename Callback>
+std::invoke_result_t<Callback, const MergeOptions&> mergeHydraulicWithChoices(
+        const std::vector<HydraulicFieldChoice>& fields,
+        const std::vector<HydraulicObjectChoice>& objects, Callback invoke,
+        const std::function<void(MergeOptions&)>& configure,
+        const DomainMergeResolver& domainResolver) {
+    // Build an immutable lookup before entering the Repository's merge lock.
+    // A duplicate (UUID, field) is rejected rather than choosing an arbitrary
+    // last-write-wins interpretation of the user's instructions.
+    const std::shared_ptr<HydraulicSelectionState> state =
+        std::make_shared<HydraulicSelectionState>();
+    for (const HydraulicFieldChoice& choice : fields) {
+        if (choice.entityUuid.isNull() || choice.field.isEmpty())
+            throw StorageError(StorageErrorKind::InvalidInput, "merge choice needs a non-null UUID and field name");
+        const Key key = keyFromUuid(choice.entityUuid);
+        QMap<QString, bool>& perEntity = state->choices[key];
+        if (perEntity.contains(choice.field))
+            throw StorageError(StorageErrorKind::InvalidInput, "duplicate merge choice: " + choice.field.toStdString());
+        perEntity.insert(choice.field, choice.side == HydraulicMergeSide::Source);
+    }
+    for (const HydraulicObjectChoice& choice : objects) {
+        if (choice.entityUuid.isNull())
+            throw StorageError(StorageErrorKind::InvalidInput, "merge object choice needs a non-null UUID");
+        const Key key = keyFromUuid(choice.entityUuid);
+        if (state->choices.contains(key))
+            throw StorageError(StorageErrorKind::InvalidInput, "cannot select both object and fields for one UUID");
+        if (!state->objectChoices.emplace(key, choice.side == HydraulicMergeSide::Source
+                                            ? MergeChoiceSide::Source : MergeChoiceSide::Target).second)
+            throw StorageError(StorageErrorKind::InvalidInput, "duplicate merge object choice");
+    }
+    MergeOptions options;
+    configureHydraulicMerge(options, state, domainResolver);
+    // Criss-cross histories: the ancestors are merged into a virtual base with
+    // the same domain rules (including the configured annotation rules) but
+    // an EMPTY selection state, since a selection answers a conflict of the
+    // tips. Nested criss-crosses reuse this configuration.
+    options.configureBaseMerge = [domainResolver, configure](MergeOptions& base) {
+        configureHydraulicMerge(base, std::make_shared<HydraulicSelectionState>(), domainResolver);
+        if (configure) configure(base);
+    };
     if (configure) configure(options);
     return invoke(options);
 }

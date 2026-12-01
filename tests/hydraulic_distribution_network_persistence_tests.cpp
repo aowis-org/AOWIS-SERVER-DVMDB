@@ -1734,6 +1734,121 @@ void exerciseUuidV7CombinationConflicts() {
     std::filesystem::remove_all(folder, ignored);
 }
 
+// Criss-cross histories: two branches merged into each other have two
+// independent lowest common ancestors. The merge uses their in-memory
+// VIRTUAL base:
+//  * an edit made on one ancestor and reverted on one tip stays reverted
+//    (choosing either single ancestor as base would lose one side);
+//  * a record the ancestors themselves disagree on is a conflict whenever
+//    the tips differ, resolved by an object choice.
+void exerciseUuidV7CrissCrossMerges() {
+    const std::filesystem::path folder = tempDir();
+    const native::ProjectId project = native::ProjectId::generate();
+    const NetworkHydraulicDistribution baseline = completeNetwork();
+    try {
+        native::Repository repository(folder);
+        const native::RevisionId raw = repository.createRootBranch(project, "main", commitMetadata());
+        const native::RevisionId base = hydraulic::saveHydraulicDistributionNetwork(
+            repository, project, "main", baseline, raw, commitMetadata());
+        const std::function<native::RevisionId(const std::string&, const native::RevisionId&,
+                                               const std::vector<hydraulic::HydraulicEntityChange>&)> edit =
+            [&](const std::string& branch, const native::RevisionId& head,
+                const std::vector<hydraulic::HydraulicEntityChange>& changes) {
+                return hydraulic::editHydraulicDistributionNetwork(
+                    repository, project, branch, baseline.uuid, changes, head, commitMetadata());
+            };
+        const std::function<native::MergeResult(const std::string&, const std::string&,
+                                                 const hydraulic::HydraulicMergeSelections&)> merge =
+            [&](const std::string& target, const std::string& source,
+                const hydraulic::HydraulicMergeSelections& selections) {
+                return hydraulic::mergeHydraulicBranches(repository, project, target, source,
+                                                         selections, commitMetadata());
+            };
+        const std::function<NetworkHydraulicDistribution(const native::RevisionId&)> load =
+            [&](const native::RevisionId& revision) {
+                const std::optional<NetworkHydraulicDistribution> network =
+                    hydraulic::loadHydraulicDistributionNetworkAtRevision(
+                        repository, project, revision, baseline.uuid);
+                require(network.has_value(), "criss-cross network missing");
+                return *network;
+            };
+
+        // Ancestor A1 edits a junction description, ancestor B1 adds a curve.
+        require(repository.createBranchAtRevision(project, "left", "main", base) == base &&
+                repository.createBranchAtRevision(project, "right", "main", base) == base,
+                "criss-cross branches did not start at the base");
+        HydraulicNodeJunction described = baseline.nodes_junctions[0];
+        described.metadata.description = QStringLiteral("described on left");
+        const HydraulicCurveGeneric curveX = item<HydraulicCurveGeneric>(43);
+        const native::RevisionId a1 = edit("left", base, {{described.uuid, hydraulic::HydraulicEntity{described}}});
+        const native::RevisionId b1 = edit("right", base, {{curveX.uuid, hydraulic::HydraulicEntity{curveX}}});
+        require(repository.createBranchAtRevision(project, "left-a1", "left", a1) == a1,
+                "cannot pin the left ancestor");
+        // Cross merges: right into left, and (the old) left into right.
+        const native::MergeResult m1 = merge("left", "right", {a1, b1, {}, {}});
+        const native::MergeResult m2 = merge("right", "left-a1", {b1, a1, {}, {}});
+        require(m1.status == native::MergeStatus::Merged && m2.status == native::MergeStatus::Merged &&
+                m1.resultHead && m2.resultHead, "criss-cross setup merges failed");
+
+        // Left reverts the description; right adds another curve.
+        HydraulicNodeJunction reverted = baseline.nodes_junctions[0];
+        const HydraulicCurveGeneric curveY = item<HydraulicCurveGeneric>(44);
+        const native::RevisionId leftTip = edit("left", *m1.resultHead, {{reverted.uuid, hydraulic::HydraulicEntity{reverted}}});
+        const native::RevisionId rightTip = edit("right", *m2.resultHead, {{curveY.uuid, hydraulic::HydraulicEntity{curveY}}});
+        const native::MergeResult crossed = merge("left", "right", {leftTip, rightTip, {}, {}});
+        require(crossed.status == native::MergeStatus::Merged && crossed.resultHead && !crossed.base,
+                "a criss-cross merge did not use a virtual merge base");
+        NetworkHydraulicDistribution expected = baseline;
+        expected.curves_generic.append(curveX);
+        expected.curves_generic.append(curveY);
+        compareNetworks(expected, load(*crossed.resultHead));
+
+        // Ancestors that disagree on the same field.
+        require(repository.createBranchAtRevision(project, "dis-left", "main", base) == base &&
+                repository.createBranchAtRevision(project, "dis-right", "main", base) == base,
+                "disagreeing branches did not start at the base");
+        HydraulicNodeJunction leftValue = baseline.nodes_junctions[0];
+        leftValue.metadata.description = QStringLiteral("left value");
+        HydraulicNodeJunction rightValue = baseline.nodes_junctions[0];
+        rightValue.metadata.description = QStringLiteral("right value");
+        const native::RevisionId l1 = edit("dis-left", base, {{leftValue.uuid, hydraulic::HydraulicEntity{leftValue}}});
+        const native::RevisionId r1 = edit("dis-right", base, {{rightValue.uuid, hydraulic::HydraulicEntity{rightValue}}});
+        require(repository.createBranchAtRevision(project, "dis-left-l1", "dis-left", l1) == l1,
+                "cannot pin the disagreeing left ancestor");
+        hydraulic::HydraulicMergeSelections keepLeft{l1, r1, {}, {}};
+        keepLeft.fields.push_back({leftValue.uuid, QStringLiteral("metadata.description"),
+                                   hydraulic::HydraulicMergeSide::Target});
+        const native::MergeResult d1 = merge("dis-left", "dis-right", keepLeft);
+        hydraulic::HydraulicMergeSelections keepRight{r1, l1, {}, {}};
+        keepRight.fields.push_back({rightValue.uuid, QStringLiteral("metadata.description"),
+                                    hydraulic::HydraulicMergeSide::Target});
+        const native::MergeResult d2 = merge("dis-right", "dis-left-l1", keepRight);
+        require(d1.status == native::MergeStatus::Merged && d2.status == native::MergeStatus::Merged &&
+                d1.resultHead && d2.resultHead, "disagreeing criss-cross setup merges failed");
+        hydraulic::HydraulicMergeSelections crossing{*d1.resultHead, *d2.resultHead, {}, {}};
+        const native::MergeResult disagreement = merge("dis-left", "dis-right", crossing);
+        require(disagreement.status == native::MergeStatus::Conflicts &&
+                disagreement.conflicts.size() == 1 &&
+                disagreement.conflicts.front().key == hydraulic::keyFromUuid(leftValue.uuid) &&
+                disagreement.conflicts.front().reason.find("merge bases disagree") != std::string::npos,
+                "ancestors disagreeing on a record were not a named conflict");
+        crossing.objects.push_back({rightValue.uuid, hydraulic::HydraulicMergeSide::Source});
+        const native::MergeResult resolved = merge("dis-left", "dis-right", crossing);
+        require(resolved.status == native::MergeStatus::Merged && resolved.resultHead,
+                "an object choice did not resolve the ancestors' disagreement");
+        NetworkHydraulicDistribution chosen = baseline;
+        chosen.nodes_junctions[0] = rightValue;
+        compareNetworks(chosen, load(*resolved.resultHead));
+        (void)repository.verifyRepository();
+    } catch (...) {
+        std::error_code ignored;
+        std::filesystem::remove_all(folder, ignored);
+        throw;
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(folder, ignored);
+}
+
 // UUIDv7 caller-pinned write qualification.
 // Even an empty edit must validate the caller's pinned branch tip before it
 // decides there is nothing to publish.
@@ -3359,6 +3474,7 @@ int main(int argc, char** argv) {
         exerciseUuidV7MergeChoiceQualification();
         exerciseUuidV7SetMembershipMerges();
         exerciseUuidV7CombinationConflicts();
+        exerciseUuidV7CrissCrossMerges();
         exerciseUuidV7CallerPinnedWrites();
         exerciseUuidV7ConcurrentSnapshots();
         exerciseUuidV7ChunkBoundaries();

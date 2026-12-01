@@ -162,6 +162,28 @@ void checkMerge(ProjectRepository& repository, const std::string& target,
     const RevisionId incoming = repository.head(source);
     const ExpectedMerge expected = expectedMerge(repository, before, incoming);
     if (expected.ambiguous) {
+        if (repository.revision(before).modelIndexed) {
+            // Model-indexed criss-cross: merged against the in-memory VIRTUAL
+            // base of all lowest common ancestors (no single stored base).
+            const MergeResult actual = repository.merge(target, source);
+            expect(actual.status == MergeStatus::Merged && !actual.base &&
+                   actual.conflicts.empty() && actual.resultHead.has_value() &&
+                   repository.revision(*actual.resultHead).parents ==
+                       std::vector<RevisionId>({before, incoming}),
+                   "model-indexed criss-cross did not merge against a virtual base");
+            // Commits only add distinct UUIDs: the merge holds exactly the
+            // records of both tips.
+            for (std::uint32_t sequence = 1; sequence <= 128; ++sequence) {
+                const bool expectedPresent =
+                    repository.getModelAt(before, key(sequence)).has_value() ||
+                    repository.getModelAt(incoming, key(sequence)).has_value();
+                expect(repository.getModelAt(*actual.resultHead, key(sequence)).has_value() ==
+                           expectedPresent,
+                       "virtual-base merge lost or invented a record");
+            }
+            expect(repository.head(source) == incoming, "merge modified source branch");
+            return;
+        }
         bool rejected = false;
         try {
             (void)repository.merge(target, source);
@@ -244,6 +266,25 @@ void testCrissCross() {
     (void)repository.verifyRepository();
 }
 
+// The same shape with model-indexed revisions merges against a virtual base.
+void testModelCrissCross() {
+    TemporaryDirectory temporary;
+    ProjectRepository repository(temporary.path() / "repo");
+    repository.createBranch("main");
+    makeCommit(repository, "main", 1, true);
+    repository.createBranch("left", "main");
+    repository.createBranch("right", "main");
+    makeCommit(repository, "left", 2, true);
+    makeCommit(repository, "right", 3, true);
+    repository.createBranch("left-base", "left");
+    checkMerge(repository, "left", "right");
+    checkMerge(repository, "right", "left-base");
+    makeCommit(repository, "left", 4, true);
+    makeCommit(repository, "right", 5, true);
+    checkMerge(repository, "left", "right"); // two independent merge bases
+    (void)repository.verifyRepository();
+}
+
 void testDominatedCommonFrontier() {
     TemporaryDirectory temporary;
     ProjectRepository repository(temporary.path() / "repo");
@@ -299,6 +340,7 @@ int main() {
             testRandomizedMergeDag(false);
             testRandomizedMergeDag(true);
             testCrissCross();
+            testModelCrissCross();
             testDominatedCommonFrontier();
             testLongSharedHistory();
         }
