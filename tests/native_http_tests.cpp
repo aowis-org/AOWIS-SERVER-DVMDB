@@ -1512,7 +1512,9 @@ void exerciseUnbornProjectHttp() {
     TestServer server(service, native::BundleLimits{4ULL * 1024ULL * 1024ULL, 10000, 1024ULL * 1024ULL});
     Client client(server.port());
     const Response repository = client.call("GET", "/dvmdb/v1/repository");
-    check(repository.status == 200 && repository.json.keys() == QStringList({"modelCodecFingerprint", "repositoryId"})
+    check(repository.status == 200 &&
+          repository.json.keys() ==
+              QStringList({"modelCodecFingerprint", "repositoryId", "transferLimits"})
           && repository.json.value("repositoryId").toString() ==
               QString::fromStdString(service.repositoryId())
           && repository.json.value("modelCodecFingerprint").toString() ==
