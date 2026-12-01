@@ -4,6 +4,7 @@
 #include "aowis/dvmdb/revision_record.h"
 #include "aowis/dvmdb/storage_error.h"
 #include <aowis/model/edit/hydraulic_distribution_root_edit.h>
+#include <aowis/model/serialization/model_codec.h>
 
 #include <aowis/dvmdb/model_validation.h>
 #include <aowis/dvmdb/model_field_merge.h>
@@ -55,7 +56,9 @@ namespace {
 constexpr quint32 manifestMagic = 0x414E5835U;
 constexpr quint32 manifestVersion = 3; // pre-release format: chunk references, not flat lists
 constexpr quint32 chunkMagic = 0x41434B32U; // ACK2
-constexpr quint32 chunkVersion = 1;
+// Version 2: chunk members are a set, stored in canonical UUID order
+// (aowis::model::canonicalUuidLess). Version 1 (insertion order) is rejected.
+constexpr quint32 chunkVersion = 2;
 constexpr std::size_t collectionCount = 17;
 constexpr qsizetype maxManifestBytes = 256 * 1024 * 1024;
 constexpr qsizetype chunkCapacity = 256;
@@ -63,7 +66,9 @@ constexpr std::uint16_t chunkKind = 101;
 
 struct Manifest {
     NetworkHydraulicDistribution metadata;
-    // Populated only by manifestFor()/loadMembersAtRevision(), never serialized inline.
+    // Populated only by manifestFor()/loadMembersAtRevision(), never serialized
+    // inline. Loaded member lists are in canonical UUID order: a collection is
+    // a set, and its chunk layout never shows through as an order.
     std::array<QList<QUuid>, collectionCount> members;
     std::array<QList<QUuid>, collectionCount> chunks;
     std::array<quint32, collectionCount> nextChunk{};
@@ -141,14 +146,26 @@ QUuid chunkUuid(const QUuid& network, std::size_t collection, quint32 serial) {
     return QUuid::fromRfc4122(digest);
 }
 
+bool canonicalUuidOrder(const QUuid& first, const QUuid& second) {
+    return aowis::model::canonicalUuidLess(first, second);
+}
+
+void sortCanonically(QList<QUuid>& ids) {
+    std::sort(ids.begin(), ids.end(), canonicalUuidOrder);
+}
+
+// A chunk holds an unordered set of members: writers may append anywhere,
+// the stored bytes are always in canonical UUID order.
 ModelRecord encodeChunk(const MemberChunk& chunk) {
     if (chunk.network.isNull() || chunk.collection >= collectionCount ||
         chunk.members.isEmpty() || chunk.members.size() > chunkCapacity)
         throw StorageError(StorageErrorKind::Corruption, "invalid membership chunk");
+    QList<QUuid> members = chunk.members;
+    sortCanonically(members);
     QByteArray bytes;
     QDataStream stream(&bytes, QIODevice::WriteOnly);
     stream.setVersion(QDataStream::Qt_6_0);
-    stream << chunkMagic << chunkVersion << chunk.network << quint32(chunk.collection) << chunk.members;
+    stream << chunkMagic << chunkVersion << chunk.network << quint32(chunk.collection) << members;
     if (stream.status() != QDataStream::Ok) throw StorageError(StorageErrorKind::Internal, "membership chunk encoding failed");
     ModelRecord record;
     record.kind = chunkKind;
@@ -175,6 +192,10 @@ MemberChunk decodeChunk(const ModelRecord& record, const QUuid& network, std::si
     if (stream.status() != QDataStream::Ok || !stream.atEnd() || magic != chunkMagic ||
         version != chunkVersion || chunk.network != network || ordinal != collection)
         throw StorageError(StorageErrorKind::Corruption, "invalid membership chunk payload");
+    // Canonical bytes only: strictly ascending (which also excludes duplicates).
+    for (qsizetype index = 1; index < chunk.members.size(); ++index)
+        if (!canonicalUuidOrder(chunk.members.at(index - 1), chunk.members.at(index)))
+            throw StorageError(StorageErrorKind::Corruption, "membership chunk is not in canonical UUID order");
     if (encodeChunk(chunk).references != record.references)
         throw StorageError(StorageErrorKind::Corruption, "membership chunk reference index mismatch");
     return chunk;
@@ -217,6 +238,9 @@ void loadMembersUsing(ReadModel readModel, Manifest& manifest,
                 throw StorageError(StorageErrorKind::LimitExceeded,
                                    "hydraulic entity collection exceeds the requested limit");
         }
+        // A collection is a set: report it in canonical order, independent of
+        // which chunk holds a member (MODEL's canonical network order).
+        sortCanonically(manifest.members[index]);
     }
 }
 
@@ -285,7 +309,8 @@ std::optional<Key> ownerChunkAtRevision(Repository& repository, const ProjectId&
 // save and conservative fallback; fast membership edits only touch one chunk.
 void buildChunks(Manifest& manifest, std::vector<ModelChange>& changes) {
     for (std::size_t collection = 0; collection < collectionCount; ++collection) {
-        const QList<QUuid>& all = manifest.members[collection];
+        QList<QUuid> all = manifest.members[collection];
+        sortCanonically(all);
         for (qsizetype offset = 0; offset < all.size(); offset += chunkCapacity) {
             const QUuid id = chunkUuid(manifest.metadata.uuid, collection, manifest.nextChunk[collection]++);
             manifest.chunks[collection].append(id);
@@ -2105,243 +2130,297 @@ void materializeDraftMembership(
 
 
 using CandidateReader = std::function<std::optional<ModelRecord>(const Key&)>;
-
-// Reconcile independent membership edits using the common-ancestor membership
-// order. Removals made on either branch are retained; independent additions
-// from both branches survive. Existing members retain their original order.
-QList<QUuid> mergeOrderedMembers(const QList<QUuid>& base, const QList<QUuid>& target,
-                                const QList<QUuid>& source) {
-    QSet<QUuid> baseline;
-    QSet<QUuid> left;
-    QSet<QUuid> right;
-    for (const QUuid& id : base) baseline.insert(id);
-    for (const QUuid& id : target) left.insert(id);
-    for (const QUuid& id : source) right.insert(id);
-    QList<QUuid> output;
-    // Membership order is model data. Never silently replace a concurrent
-    // reorder or a positional insertion with our deterministic append order.
-    // This reconciler is deliberately restricted to append/remove edits.
-    const auto appendOrRemoveOnly = [&base, &baseline](const QList<QUuid>& branch) {
-        qsizetype previous = -1;
-        bool encounteredNew = false;
-        for (const QUuid& id : branch) {
-            if (!baseline.contains(id)) { encounteredNew = true; continue; }
-            if (encounteredNew) return false;
-            const qsizetype position = base.indexOf(id);
-            if (position <= previous) return false;
-            previous = position;
-        }
-        return true;
-    };
-    if (!appendOrRemoveOnly(target) || !appendOrRemoveOnly(source))
-        throw StorageError(StorageErrorKind::Conflict, "membership ordering changes require explicit resolution");
-    QSet<QUuid> seen;
-    const auto insert = [&output, &seen](const QUuid& id) {
-        if (!seen.contains(id)) { output.append(id); seen.insert(id); }
-    };
-    for (const QUuid& id : base)
-        if (left.contains(id) && right.contains(id)) insert(id);
-    for (const QUuid& id : target)
-        if (!baseline.contains(id)) insert(id);
-    for (const QUuid& id : source)
-        if (!baseline.contains(id)) insert(id);
-    return output;
-}
+using CandidateSetter = std::function<void(const Key&, std::optional<ModelRecord>)>;
 
 // Root metadata merges field by field (MODEL's "hydraulic.network_root"
 // merge: scalar fields, option-group fields, project units per quantity).
 // Unresolved field conflicts are reported in *conflictingFields; explicit
 // fieldChoices for exactly those names resolve them.
-std::optional<ModelRecord> mergeHydraulicMembershipRecord(
+//
+// Membership is NOT merged here. Collections are sets and their chunks are a
+// storage layout: the merged root keeps the target's chunk list as a
+// placeholder, and reconcileHydraulicMembership() rebuilds the membership of
+// every network from the three tips before the candidate is validated.
+std::optional<ModelRecord> mergeHydraulicRootRecord(
     const ModelRecord& base, const ModelRecord& target, const ModelRecord& source,
     const QMap<QString, bool>& fieldChoices = {},
     std::vector<std::string>* conflictingFields = nullptr) {
-    if (base.kind != target.kind || base.kind != source.kind) return std::nullopt;
-    if (base.kind == chunkKind) {
-        // Read only enough of the envelope to determine the expected owner;
-        // decodeChunk then verifies all bytes and the stored reference index.
-        QDataStream stream(qByteArrayFromBytes(base.payload));
-        stream.setVersion(QDataStream::Qt_6_0);
-        quint32 magic = 0, version = 0, collection = 0;
-        QUuid network;
-        stream >> magic >> version >> network >> collection;
-        if (stream.status() != QDataStream::Ok || magic != chunkMagic ||
-            version != chunkVersion || collection >= collectionCount) return std::nullopt;
-        const MemberChunk ancestor = decodeChunk(base, network, collection);
-        const MemberChunk left = decodeChunk(target, network, collection);
-        const MemberChunk right = decodeChunk(source, network, collection);
-        MemberChunk merged{network, collection,
-            mergeOrderedMembers(ancestor.members, left.members, right.members)};
-        if (merged.members.isEmpty() || merged.members.size() > chunkCapacity)
+    if (base.kind != hydraulicDistributionNetworkKind || target.kind != base.kind ||
+        source.kind != base.kind) return std::nullopt;
+    const Manifest ancestor = decodeManifest(qByteArrayFromBytes(base.payload));
+    const Manifest left = decodeManifest(qByteArrayFromBytes(target.payload));
+    const Manifest right = decodeManifest(qByteArrayFromBytes(source.payload));
+    if (ancestor.metadata.uuid != left.metadata.uuid ||
+        ancestor.metadata.uuid != right.metadata.uuid) return std::nullopt;
+    const QByteArray baseMetadata = aowis::model::hydraulicDistributionRootImage(ancestor.metadata);
+    const QByteArray leftMetadata = aowis::model::hydraulicDistributionRootImage(left.metadata);
+    const QByteArray rightMetadata = aowis::model::hydraulicDistributionRootImage(right.metadata);
+    if (baseMetadata.isEmpty() || leftMetadata.isEmpty() || rightMetadata.isEmpty())
+        return std::nullopt;
+    Manifest merged = left;
+    if (leftMetadata == baseMetadata) merged.metadata = right.metadata;
+    if (leftMetadata != rightMetadata && leftMetadata != baseMetadata &&
+        rightMetadata != baseMetadata) {
+        const std::optional<aowis::dvmdb::ModelFieldMerge> fields =
+            aowis::dvmdb::mergeModelFields(ancestor.metadata.uuid,
+                QStringLiteral("hydraulic.network_root"),
+                baseMetadata, leftMetadata, rightMetadata, fieldChoices);
+        if (!fields) return std::nullopt;
+        if (!fields->conflicting_fields.isEmpty()) {
+            if (conflictingFields != nullptr)
+                for (const QString& field : fields->conflicting_fields)
+                    conflictingFields->push_back(field.toStdString());
             return std::nullopt;
-        return encodeChunk(merged);
+        }
+        const std::optional<NetworkHydraulicDistribution> metadata =
+            aowis::model::decodeHydraulicDistributionRootImage(fields->content);
+        if (!metadata || metadata->uuid != ancestor.metadata.uuid) return std::nullopt;
+        merged.metadata = *metadata;
     }
-    if (base.kind == hydraulicDistributionNetworkKind) {
-        const Manifest ancestor = decodeManifest(qByteArrayFromBytes(base.payload));
-        const Manifest left = decodeManifest(qByteArrayFromBytes(target.payload));
-        const Manifest right = decodeManifest(qByteArrayFromBytes(source.payload));
-        if (ancestor.metadata.uuid != left.metadata.uuid ||
-            ancestor.metadata.uuid != right.metadata.uuid) return std::nullopt;
-        const QByteArray baseMetadata = aowis::model::hydraulicDistributionRootImage(ancestor.metadata);
-        const QByteArray leftMetadata = aowis::model::hydraulicDistributionRootImage(left.metadata);
-        const QByteArray rightMetadata = aowis::model::hydraulicDistributionRootImage(right.metadata);
-        if (baseMetadata.isEmpty() || leftMetadata.isEmpty() || rightMetadata.isEmpty())
-            return std::nullopt;
-        Manifest merged = leftMetadata == baseMetadata ? right : left;
-        if (leftMetadata != rightMetadata && leftMetadata != baseMetadata &&
-            rightMetadata != baseMetadata) {
-            const std::optional<aowis::dvmdb::ModelFieldMerge> fields =
-                aowis::dvmdb::mergeModelFields(ancestor.metadata.uuid,
-                    QStringLiteral("hydraulic.network_root"),
-                    baseMetadata, leftMetadata, rightMetadata, fieldChoices);
-            if (!fields) return std::nullopt;
-            if (!fields->conflicting_fields.isEmpty()) {
-                if (conflictingFields != nullptr)
-                    for (const QString& field : fields->conflicting_fields)
-                        conflictingFields->push_back(field.toStdString());
-                return std::nullopt;
+    for (std::size_t i = 0; i < collectionCount; ++i)
+        merged.nextChunk[i] = std::max(left.nextChunk[i], right.nextChunk[i]);
+    ModelRecord record;
+    record.kind = hydraulicDistributionNetworkKind;
+    record.payload = bytesFromQByteArray(encodeManifest(merged));
+    record.references = chunkKeys(merged);
+    return record;
+}
+
+// Membership chunks are a storage layout, not model data. Any concurrent
+// difference of a chunk (both sides changed it, one side removed it, or both
+// created it under the same deterministic serial UUID) keeps one side's
+// record as a placeholder; reconcileHydraulicMembership() then rebuilds or
+// removes it. Everything else is left to the normal conflict handling.
+MergeResolution resolveHydraulicStructure(const Key&,
+    const std::optional<ModelRecord>& ancestor,
+    const std::optional<ModelRecord>& target,
+    const std::optional<ModelRecord>& source) {
+    const ModelRecord* example = target ? &*target : (source ? &*source : nullptr);
+    if (example == nullptr || example->kind != chunkKind) return MergeResolution{};
+    for (const std::optional<ModelRecord>* record : {&ancestor, &target, &source})
+        if (*record && (*record)->kind != chunkKind) return MergeResolution{};
+    return MergeResolution{*example, {}};
+}
+
+// The membership of one network at one immutable tip: its root manifest,
+// each collection's member set (canonical order) and the members of each of
+// its chunks.
+struct TipMembership {
+    Manifest manifest;
+    std::map<Key, QList<QUuid>> chunkMembers;
+    std::array<QSet<QUuid>, collectionCount> sets;
+};
+
+std::optional<TipMembership> tipMembership(const CandidateReader& read, const Key& networkKey) {
+    const std::optional<ModelRecord> root = read(networkKey);
+    if (!root || root->kind != hydraulicDistributionNetworkKind) return std::nullopt;
+    TipMembership tip;
+    tip.manifest = decodeManifest(qByteArrayFromBytes(root->payload));
+    if (tip.manifest.metadata.uuid != uuidFromKey(networkKey))
+        throw StorageError(StorageErrorKind::Corruption, "hydraulic root UUID mismatch in merge");
+    checkRoot(tip.manifest, *root);
+    std::set<Key> seen;
+    for (std::size_t collection = 0; collection < collectionCount; ++collection) {
+        for (const QUuid& chunkId : tip.manifest.chunks[collection]) {
+            const std::optional<ModelRecord> record = read(keyFromUuid(chunkId));
+            if (!record)
+                throw StorageError(StorageErrorKind::Corruption, "missing hydraulic membership chunk in merge");
+            const MemberChunk chunk = decodeChunk(*record, tip.manifest.metadata.uuid, collection);
+            for (const QUuid& member : chunk.members) {
+                if (!seen.insert(keyFromUuid(member)).second)
+                    throw StorageError(StorageErrorKind::Corruption, "duplicate network member in merge");
+                tip.manifest.members[collection].append(member);
+                tip.sets[collection].insert(member);
             }
-            const std::optional<NetworkHydraulicDistribution> metadata =
-                aowis::model::decodeHydraulicDistributionRootImage(fields->content);
-            if (!metadata || metadata->uuid != ancestor.metadata.uuid) return std::nullopt;
-            merged = left;
-            merged.metadata = *metadata;
+            tip.chunkMembers.emplace(keyFromUuid(chunkId), chunk.members);
         }
-        for (std::size_t i = 0; i < collectionCount; ++i) {
-            merged.chunks[i] = mergeOrderedMembers(ancestor.chunks[i],
-                                                   left.chunks[i], right.chunks[i]);
-            merged.nextChunk[i] = std::max(left.nextChunk[i], right.nextChunk[i]);
-        }
-        ModelRecord record;
-        record.kind = hydraulicDistributionNetworkKind;
-        record.payload = bytesFromQByteArray(encodeManifest(merged));
-        record.references = chunkKeys(merged);
-        return record;
+        sortCanonically(tip.manifest.members[collection]);
     }
-    return std::nullopt;
+    return tip;
 }
 
-std::optional<ModelRecord> mergeConcurrentHydraulicChunk(
-    const ModelRecord& target, const ModelRecord& source) {
-    if (target.kind != chunkKind || source.kind != chunkKind) return std::nullopt;
-    QDataStream stream(qByteArrayFromBytes(target.payload));
-    stream.setVersion(QDataStream::Qt_6_0);
-    quint32 magic = 0, version = 0, collection = 0;
-    QUuid network;
-    stream >> magic >> version >> network >> collection;
-    if (stream.status() != QDataStream::Ok || magic != chunkMagic ||
-        version != chunkVersion || collection >= collectionCount) return std::nullopt;
-    const MemberChunk left = decodeChunk(target, network, collection);
-    const MemberChunk right = decodeChunk(source, network, collection);
-    MemberChunk merged{network, collection, left.members};
-    for (const QUuid& id : right.members)
-        if (!merged.members.contains(id)) merged.members.append(id);
-    if (merged.members.size() > chunkCapacity) return std::nullopt;
-    return encodeChunk(merged);
+// Three-way merge of one collection's member SET. A member removed on either
+// side is removed, a member added on either side is kept. A collection has no
+// order, so this never conflicts. (Delete-versus-edit of the entity record
+// itself is still a native conflict that needs an explicit object choice.)
+QSet<QUuid> mergeMemberSets(const QSet<QUuid>& base, const QSet<QUuid>& target,
+                            const QSet<QUuid>& source) {
+    if (target == base) return source;
+    if (source == base) return target;
+    QSet<QUuid> merged;
+    for (const QUuid& id : target)
+        if (!base.contains(id) || source.contains(id)) merged.insert(id);
+    for (const QUuid& id : source)
+        if (!base.contains(id)) merged.insert(id);
+    return merged;
 }
 
-// A selected object may have been removed from its old membership chunk by
-// the other branch. Locate its *actual historical owner*, then restore only
-// the chosen entity to the candidate membership; never restore unrelated
-// records deleted by either branch. All updates are ephemeral until the
-// repository's reference and full hydraulic validators accept the snapshot.
-std::optional<std::string> reconcileExplicitHydraulicMembership(
-    const MergeCandidate& candidate,
-    const std::function<void(const Key&, std::optional<ModelRecord>)>& set,
-    const CandidateReader& target,
-    const CandidateReader& source,
-    const std::map<Key, MergeChoiceSide>& choices) {
+// Rebuilds the membership (root chunk lists and chunk records) of every
+// network in the merge candidate from the three immutable tips:
+//  * each collection is the three-way merge of its member sets;
+//  * an explicitly chosen surviving entity stays a member where the chosen
+//    side had it, even if the other side removed it; a chosen deletion (no
+//    record in the candidate) is not a member;
+//  * chunks keep the target's layout, then the source's, so unchanged chunks
+//    keep their bytes; new members fill the last chunk, then new chunks.
+// Chunk size limits, emptied chunks and chunks created independently under
+// the same serial UUID are therefore never merge conflicts. Runs before the
+// reference preflight and the complete candidate validation.
+std::optional<std::string> reconcileHydraulicMembership(
+    const MergeCandidate& candidate, const CandidateSetter& set,
+    const CandidateReader& ancestor, const CandidateReader& target,
+    const CandidateReader& source, const std::map<Key, MergeChoiceSide>& choices) {
     try {
+        for (const std::pair<const Key, MergeChoiceSide>& choice : choices) {
+            for (const CandidateReader* reader : {&ancestor, &target, &source}) {
+                const std::optional<ModelRecord> record = (*reader)(choice.first);
+                if (record && (record->kind == hydraulicDistributionNetworkKind ||
+                               record->kind == chunkKind))
+                    return std::string("internal membership records cannot be selected directly");
+            }
+        }
         std::vector<Key> networks;
         candidate.forEach([&networks](const Key& key, const ModelRecord& record) {
             if (record.kind == hydraulicDistributionNetworkKind) networks.push_back(key);
         });
+        std::set<Key> keptChoices;
+        for (const Key& networkKey : networks) {
+            const std::optional<ModelRecord> rootRecord = candidate.get(networkKey);
+            if (!rootRecord)
+                throw StorageError(StorageErrorKind::Corruption, "merge candidate lost a network root");
+            Manifest merged = decodeManifest(qByteArrayFromBytes(rootRecord->payload));
+            const QUuid networkId = uuidFromKey(networkKey);
+            if (merged.metadata.uuid != networkId)
+                throw StorageError(StorageErrorKind::Corruption, "hydraulic root UUID mismatch in merge");
+            const std::optional<TipMembership> baseTip = tipMembership(ancestor, networkKey);
+            const std::optional<TipMembership> leftTip = tipMembership(target, networkKey);
+            const std::optional<TipMembership> rightTip = tipMembership(source, networkKey);
+            if (baseTip && (!leftTip || !rightTip))
+                return std::string("hydraulic distribution network deletion requires an explicit resolution");
+            if (!leftTip && !rightTip)
+                throw StorageError(StorageErrorKind::Corruption, "merged network root exists on neither tip");
+            bool rootChanged = false;
+            for (std::size_t collection = 0; collection < collectionCount; ++collection) {
+                const std::uint16_t memberKind = hydraulicMemberKindForCollection(collection);
+                const QSet<QUuid> empty;
+                const QSet<QUuid>& baseSet = baseTip ? baseTip->sets[collection] : empty;
+                const QSet<QUuid>& leftSet = leftTip ? leftTip->sets[collection] : empty;
+                const QSet<QUuid>& rightSet = rightTip ? rightTip->sets[collection] : empty;
+                QSet<QUuid> members = mergeMemberSets(baseSet, leftSet, rightSet);
+                for (const std::pair<const Key, MergeChoiceSide>& choice : choices) {
+                    const QUuid id = uuidFromKey(choice.first);
+                    const QSet<QUuid>& chosenSide =
+                        choice.second == MergeChoiceSide::Source ? rightSet : leftSet;
+                    if (chosenSide.contains(id)) members.insert(id);
+                }
+                // The members are exactly the surviving entity records. A
+                // member present unchanged on all three tips cannot have lost
+                // its record; every other member is checked.
+                QList<QUuid> ordered;
+                ordered.reserve(members.size());
+                for (const QUuid& id : members) {
+                    const Key key = keyFromUuid(id);
+                    if (!(baseSet.contains(id) && leftSet.contains(id) && rightSet.contains(id))) {
+                        const std::optional<ModelRecord> record = candidate.get(key);
+                        if (!record) continue; // deleted on one side, or a chosen deletion
+                        if (record->kind != memberKind)
+                            return std::string("merged hydraulic member has the wrong record kind");
+                    }
+                    if (choices.contains(key)) keptChoices.insert(key);
+                    ordered.append(id);
+                }
+                sortCanonically(ordered);
+
+                // Every chunk UUID this collection uses on any tip or in the
+                // candidate root: reused for the layout or removed below.
+                std::set<Key> knownChunks;
+                quint32 serial = merged.nextChunk[collection];
+                for (const std::optional<TipMembership>* tip : {&baseTip, &leftTip, &rightTip}) {
+                    if (!*tip) continue;
+                    for (const QUuid& chunkId : (*tip)->manifest.chunks[collection])
+                        knownChunks.insert(keyFromUuid(chunkId));
+                    serial = std::max(serial, (*tip)->manifest.nextChunk[collection]);
+                }
+                for (const QUuid& chunkId : merged.chunks[collection])
+                    knownChunks.insert(keyFromUuid(chunkId));
+
+                QSet<QUuid> remaining(ordered.cbegin(), ordered.cend());
+                QList<QUuid> layoutIds;
+                std::vector<QList<QUuid>> layoutMembers;
+                std::set<Key> layoutKeys;
+                for (const std::optional<TipMembership>* tip : {&leftTip, &rightTip}) {
+                    if (!*tip) continue;
+                    for (const QUuid& chunkId : (*tip)->manifest.chunks[collection]) {
+                        const Key chunkKey = keyFromUuid(chunkId);
+                        if (layoutKeys.contains(chunkKey)) continue;
+                        QList<QUuid> kept;
+                        for (const QUuid& member : (*tip)->chunkMembers.at(chunkKey))
+                            if (remaining.remove(member)) kept.append(member);
+                        if (kept.isEmpty()) continue;
+                        layoutKeys.insert(chunkKey);
+                        layoutIds.append(chunkId);
+                        layoutMembers.push_back(std::move(kept));
+                    }
+                }
+                QList<QUuid> spill(remaining.cbegin(), remaining.cend());
+                sortCanonically(spill);
+                qsizetype next = 0;
+                if (!layoutMembers.empty()) {
+                    QList<QUuid>& last = layoutMembers.back();
+                    while (next < spill.size() && last.size() < chunkCapacity)
+                        last.append(spill.at(next++));
+                }
+                while (next < spill.size()) {
+                    Key chunkKey{};
+                    QUuid chunkId;
+                    do {
+                        if (serial == std::numeric_limits<quint32>::max())
+                            throw StorageError(StorageErrorKind::LimitExceeded,
+                                               "hydraulic chunk serial exhausted during merge");
+                        chunkId = chunkUuid(networkId, collection, serial++);
+                        chunkKey = keyFromUuid(chunkId);
+                    } while (knownChunks.contains(chunkKey) || candidate.get(chunkKey));
+                    knownChunks.insert(chunkKey);
+                    layoutKeys.insert(chunkKey);
+                    layoutIds.append(chunkId);
+                    layoutMembers.push_back(spill.mid(next, chunkCapacity));
+                    next += chunkCapacity;
+                }
+
+                for (std::size_t index = 0; index < layoutMembers.size(); ++index) {
+                    const Key chunkKey = keyFromUuid(layoutIds.at(static_cast<qsizetype>(index)));
+                    ModelRecord expected = encodeChunk(MemberChunk{
+                        networkId, collection, layoutMembers[index]});
+                    const std::optional<ModelRecord> current = candidate.get(chunkKey);
+                    if (!current || current->kind != expected.kind ||
+                        current->payload != expected.payload ||
+                        current->references != expected.references)
+                        set(chunkKey, std::move(expected));
+                }
+                for (const Key& chunkKey : knownChunks)
+                    if (!layoutKeys.contains(chunkKey) && candidate.get(chunkKey))
+                        set(chunkKey, std::nullopt);
+                if (merged.chunks[collection] != layoutIds) {
+                    merged.chunks[collection] = layoutIds;
+                    rootChanged = true;
+                }
+                if (merged.nextChunk[collection] != serial) {
+                    merged.nextChunk[collection] = serial;
+                    rootChanged = true;
+                }
+            }
+            if (rootChanged) {
+                ModelRecord root = *rootRecord;
+                root.payload = bytesFromQByteArray(encodeManifest(merged));
+                root.references = chunkKeys(merged);
+                set(networkKey, std::move(root));
+            }
+        }
+        // A chosen surviving hydraulic entity must still belong to a network.
         for (const std::pair<const Key, MergeChoiceSide>& choice : choices) {
-            const std::optional<ModelRecord> historicalTarget = target(choice.first);
-            const std::optional<ModelRecord> historicalSource = source(choice.first);
-            for (const std::optional<ModelRecord>& record : {historicalTarget, historicalSource}) {
-                if (record && (record->kind == hydraulicDistributionNetworkKind || record->kind == chunkKind))
-                    throw StorageError(StorageErrorKind::InvalidInput, "internal membership records cannot be selected directly");
-            }
             const std::optional<ModelRecord> kept = candidate.get(choice.first);
-            if (!kept || kept->kind == hydraulicDistributionNetworkKind || kept->kind == chunkKind)
-                continue; // a selected deletion, or a non-entity choice
-            std::size_t type = collectionCount;
-            const std::array<std::uint16_t, collectionCount> kinds = {
-#define RESTORE_KIND(name, entityType, kind) static_cast<std::uint16_t>(kind),
-                AOWIS_DVMDB_HYDRAULIC_COLLECTIONS(RESTORE_KIND)
-#undef RESTORE_KIND
-            };
-            for (std::size_t i = 0; i < kinds.size(); ++i)
-                if (kept->kind == kinds[i]) type = i;
-            if (type == collectionCount) continue;
-
-            // Already represented by a surviving membership chunk? Nothing
-            // to repair; the normal validator will check all relationships.
-            std::optional<Key> owner;
-            bool alreadyMember = false;
-            for (const Key& networkKey : networks) {
-                const ModelRecord root = *candidate.get(networkKey);
-                const Manifest manifest = decodeManifest(qByteArrayFromBytes(root.payload));
-                for (const QUuid& chunkId : manifest.chunks[type]) {
-                    const std::optional<ModelRecord> record = candidate.get(keyFromUuid(chunkId));
-                    if (!record) continue; // validator handles unrelated inconsistencies
-                    const MemberChunk chunk = decodeChunk(*record, manifest.metadata.uuid, type);
-                    if (chunk.members.contains(uuidFromKey(choice.first))) {
-                        if (owner) throw StorageError(StorageErrorKind::Conflict, "entity belongs to multiple candidate networks");
-                        owner = networkKey;
-                        alreadyMember = true;
-                    }
-                }
-            }
-            if (alreadyMember) continue;
-
-            // Look for membership on the selected side of the original edit.
-            const CandidateReader& selectedSide = choice.second == MergeChoiceSide::Source
-                ? source : target;
-            for (const Key& networkKey : networks) {
-                const std::optional<ModelRecord> historicRoot = selectedSide(networkKey);
-                if (!historicRoot || historicRoot->kind != hydraulicDistributionNetworkKind) continue;
-                const Manifest original = decodeManifest(qByteArrayFromBytes(historicRoot->payload));
-                for (const QUuid& chunkId : original.chunks[type]) {
-                    const std::optional<ModelRecord> historicChunk = selectedSide(keyFromUuid(chunkId));
-                    if (!historicChunk) throw StorageError(StorageErrorKind::Corruption, "missing historical membership chunk");
-                    const MemberChunk members = decodeChunk(*historicChunk, original.metadata.uuid, type);
-                    if (members.members.contains(uuidFromKey(choice.first))) {
-                        if (owner) throw StorageError(StorageErrorKind::Conflict, "ambiguous historical entity ownership");
-                        owner = networkKey;
-                    }
-                }
-            }
-            if (!owner) throw StorageError(StorageErrorKind::Conflict, "chosen entity has no historical network membership");
-            ModelRecord root = *candidate.get(*owner);
-            Manifest manifest = decodeManifest(qByteArrayFromBytes(root.payload));
-            const QUuid id = uuidFromKey(choice.first);
-            bool appended = false;
-            if (!manifest.chunks[type].isEmpty()) {
-                const Key lastKey = keyFromUuid(manifest.chunks[type].last());
-                const std::optional<ModelRecord> previous = candidate.get(lastKey);
-                if (previous) {
-                    MemberChunk chunk = decodeChunk(*previous, manifest.metadata.uuid, type);
-                    if (chunk.members.size() < chunkCapacity) {
-                        chunk.members.append(id);
-                        set(lastKey, encodeChunk(chunk));
-                        appended = true;
-                    }
-                }
-            }
-            if (!appended) {
-                if (manifest.nextChunk[type] == std::numeric_limits<quint32>::max())
-                    throw StorageError(StorageErrorKind::LimitExceeded, "membership serial exhausted while restoring entity");
-                const QUuid newId = chunkUuid(manifest.metadata.uuid, type, manifest.nextChunk[type]++);
-                if (candidate.get(keyFromUuid(newId)))
-                    throw StorageError(StorageErrorKind::Internal, "membership UUID collision during merge");
-                manifest.chunks[type].append(newId);
-                set(keyFromUuid(newId), encodeChunk(MemberChunk{manifest.metadata.uuid, type, {id}}));
-                root.payload = bytesFromQByteArray(encodeManifest(manifest));
-                root.references = chunkKeys(manifest);
-                set(*owner, std::move(root));
-            }
+            if (kept && isHydraulicMemberKind(kept->kind) && !keptChoices.contains(choice.first))
+                return std::string("chosen entity has no historical network membership");
         }
         return std::nullopt;
     } catch (const std::exception& error) {
@@ -2349,19 +2428,33 @@ std::optional<std::string> reconcileExplicitHydraulicMembership(
     }
 }
 
+// Outgoing reference index of a canonical member payload of `kind`, exactly as
+// every writer stores it; nullopt for a payload that is not canonical.
+std::optional<std::vector<Key>> memberRecordReferences(std::uint16_t kind,
+                                                       const QByteArray& payload,
+                                                       const QUuid& uuid) {
+#define MEMBER_RECORD_REFERENCES(name, type, memberKind) \
+    if (kind == static_cast<std::uint16_t>(memberKind)) { \
+        const std::optional<type> decoded = ModelCodec<type>::decode(payload); \
+        if (!decoded || decoded->uuid != uuid || ModelCodec<type>::encode(*decoded) != payload) \
+            return std::nullopt; \
+        return membershipReferences(HydraulicEntity{*decoded}); \
+    }
+    AOWIS_DVMDB_HYDRAULIC_COLLECTIONS(MEMBER_RECORD_REFERENCES)
+#undef MEMBER_RECORD_REFERENCES
+    return std::nullopt;
+}
+
 // Core has no Qt dependency. Only canonical, already-valid typed entities
-// can reach this resolver, and only if their stored references are unchanged.
+// reach this resolver.
 MergeResolution resolveHydraulicRecord(const Key& key, const ModelRecord& base,
                                         const ModelRecord& target, const ModelRecord& source,
                                         const QMap<QString, bool>& fieldChoices) {
     MergeResolution rejected{};
     if (base.kind == chunkKind) {
-        try {
-            const std::optional<ModelRecord> merged =
-                mergeHydraulicMembershipRecord(base, target, source);
-            if (merged) return MergeResolution{*merged, {}};
-        } catch (const std::exception&) { /* conservative conflict */ }
-        return rejected;
+        // Placeholder only: reconcileHydraulicMembership() rebuilds chunks.
+        if (target.kind != chunkKind || source.kind != chunkKind) return rejected;
+        return MergeResolution{target, {}};
     }
     if (base.kind == hydraulicDistributionNetworkKind) {
         if (target.kind != base.kind || source.kind != base.kind) return rejected;
@@ -2369,7 +2462,7 @@ MergeResolution resolveHydraulicRecord(const Key& key, const ModelRecord& base,
         if (!fieldChoices.isEmpty()) {
             std::vector<std::string> preview;
             try {
-                (void)mergeHydraulicMembershipRecord(base, target, source, {}, &preview);
+                (void)mergeHydraulicRootRecord(base, target, source, {}, &preview);
             } catch (const std::exception&) {
                 throw StorageError(StorageErrorKind::Corruption,
                                    "cannot resolve fields of an invalid network root");
@@ -2382,7 +2475,7 @@ MergeResolution resolveHydraulicRecord(const Key& key, const ModelRecord& base,
             }
         }
         try {
-            const std::optional<ModelRecord> merged = mergeHydraulicMembershipRecord(
+            const std::optional<ModelRecord> merged = mergeHydraulicRootRecord(
                 base, target, source, fieldChoices, &rejected.conflictingFields);
             if (merged) return MergeResolution{*merged, {}};
         } catch (const std::exception&) {
@@ -2390,9 +2483,14 @@ MergeResolution resolveHydraulicRecord(const Key& key, const ModelRecord& base,
         }
         return rejected;
     }
-    if (base.kind != target.kind || target.kind != source.kind ||
-        base.references != target.references || base.references != source.references)
-        return rejected; // topology or ownership change
+    // A changed record kind is never a field merge. UUID references are
+    // ordinary fields: one branch may rewire a pipe or change its material
+    // while the other edits its diameter, and both changes are kept. The
+    // merged entity's reference index is derived from the merged payload; the
+    // reference preflight and the complete candidate validator then check
+    // every target exactly as for a Commit.
+    if (base.kind != target.kind || target.kind != source.kind)
+        return rejected;
     QString kindName;
     // Map persisted kind codes to the codec's canonical field-merge descriptors.
     static const std::array<const char*, collectionCount> canonicalKinds = {
@@ -2437,8 +2535,12 @@ MergeResolution resolveHydraulicRecord(const Key& key, const ModelRecord& base,
         return rejected;
     }
     if (merged->content.isEmpty()) return rejected;
+    const std::optional<std::vector<Key>> references =
+        memberRecordReferences(base.kind, merged->content, uuidFromKey(key));
+    if (!references) return rejected;
     ModelRecord record = target;
     record.payload = bytesFromQByteArray(merged->content);
+    record.references = *references;
     return MergeResolution{std::move(record), {}};
 }
 
@@ -2505,14 +2607,12 @@ std::invoke_result_t<Callback, const MergeOptions&> mergeHydraulicWithChoices(
         if (match != choices.end()) consumed.insert(key);
         return result;
     };
-    options.resolveConcurrentAddition = [](const Key&, const ModelRecord& targetRecord,
+    // Chunks are rebuilt by reconcileHydraulicMembership(); any concurrent
+    // chunk difference only needs a placeholder (resolveHydraulicStructure).
+    options.resolveStructural = resolveHydraulicStructure;
+    options.resolveConcurrentAddition = [](const Key& key, const ModelRecord& targetRecord,
                                             const ModelRecord& sourceRecord) {
-        try {
-            const std::optional<ModelRecord> merged =
-                mergeConcurrentHydraulicChunk(targetRecord, sourceRecord);
-            if (merged) return MergeResolution{*merged, {}};
-        } catch (const std::exception&) { /* fail closed */ }
-        return MergeResolution{};
+        return resolveHydraulicStructure(key, std::nullopt, targetRecord, sourceRecord);
     };
     options.checkSelections = [&choices, &consumed, &objectChoices, &consumedObjects]()
         -> std::optional<std::string> {
@@ -2522,12 +2622,12 @@ std::invoke_result_t<Callback, const MergeOptions&> mergeHydraulicWithChoices(
             return std::string("merge contains unused or inapplicable object choices");
         return std::nullopt;
     };
-    options.reconcile = [&objectChoices](
-        const MergeCandidate& candidate,
-        const std::function<void(const Key&, std::optional<ModelRecord>)>& set,
-        const CandidateReader& targetReader, const CandidateReader& sourceReader) {
-        return reconcileExplicitHydraulicMembership(candidate, set, targetReader,
-                                                    sourceReader, objectChoices);
+    options.reconcileWithBase = [&objectChoices](
+        const MergeCandidate& candidate, const CandidateSetter& set,
+        const CandidateReader& ancestorReader, const CandidateReader& targetReader,
+        const CandidateReader& sourceReader) {
+        return reconcileHydraulicMembership(candidate, set, ancestorReader, targetReader,
+                                            sourceReader, objectChoices);
     };
     options.validate = annotations::validateAnnotationSnapshot;
     if (configure) configure(options);

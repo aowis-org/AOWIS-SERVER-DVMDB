@@ -10,6 +10,7 @@
 #include "aowis/dvmdb/model_record_conversion.h"
 #include <aowis/model/edit/model_edit_transaction.h>
 #include <aowis/model/edit/hydraulic_distribution_root_edit.h>
+#include <aowis/model/serialization/model_codec.h>
 #endif
 
 #include <httplib.h>
@@ -22,6 +23,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
+#include <QSet>
 #include <QStringList>
 #include <QUuid>
 
@@ -291,11 +293,12 @@ QString branchIdOf(aowis::dvmdb::ProjectService& service, const QString& project
     return QString::fromStdString(id->toString());
 }
 
-// Independent reference for the historyDelta version 2 digest, computed the
-// way the GUI does it: from a COMPLETE network and the delta's orderedTypes.
+// Independent reference for the historyDelta version 3 digest, computed the
+// way the GUI does it: from a COMPLETE network and the delta's orderedTypes,
+// with every listed collection's members in canonical UUID order.
 QString historyDeltaDigestReference(const NetworkHydraulicDistribution& network,
                                     const QJsonArray& orderedTypes) {
-    QByteArray bytes("AOWIS-HISTORY-DELTA-2");
+    QByteArray bytes("AOWIS-HISTORY-DELTA-3");
     const std::function<void(quint32)> u32 = [&bytes](quint32 value) {
         for (int shift = 24; shift >= 0; shift -= 8)
             bytes.append(static_cast<char>((value >> shift) & 0xffU));
@@ -326,6 +329,7 @@ QString historyDeltaDigestReference(const NetworkHydraulicDistribution& network,
         HISTORY_REFERENCE_MEMBERS(controls_simple, HydraulicControlSimple)
         HISTORY_REFERENCE_MEMBERS(controls_rules, HydraulicControlRule)
 #undef HISTORY_REFERENCE_MEMBERS
+        std::sort(members.begin(), members.end(), aowis::model::canonicalUuidLess);
         const QByteArray name = type.toString().toUtf8();
         u32(static_cast<quint32>(name.size()));
         bytes.append(name);
@@ -4321,9 +4325,9 @@ void exerciseCompleteNetworkDraftImportHttp() {
     }
 }
 
-// D5: a member deleted and re-created in a later action moves to the end of
-// its collection; History across those actions sends forward-placement moves
-// (each desired member in turn moved from its later index to its final one).
+// Collections are sets: a member deleted and re-created in a later action
+// keeps its canonical place, and History across those actions sends only
+// the deletion or creation itself, never a member position (version 3).
 void exerciseHydraulicHistoryReorderHttp() {
     namespace native = aowis::dvmdb;
     TemporaryRoot root;
@@ -4415,22 +4419,23 @@ void exerciseHydraulicHistoryReorderHttp() {
             return ids;
         };
     const std::optional<NetworkHydraulicDistribution> atTwo = current();
-    const QList<QUuid> j = order(network);
-    check(atTwo && order(*atTwo) == QList<QUuid>{j[0], j[2], j[3], j[4], j[1]},
-          "a re-created junction was not appended to its collection");
+    QList<QUuid> j = order(network);
+    std::sort(j.begin(), j.end(), aowis::model::canonicalUuidLess);
+    // Collections are sets: a re-created junction is not "moved to the end",
+    // every load reports canonical UUID order.
+    check(atTwo && order(*atTwo) == j,
+          "a re-created junction changed the canonical collection order");
     struct Step {
         QString generation;
         QString position;
-        std::vector<std::pair<QUuid, int>> moves;
         int edits;
         const char* message;
     };
     const std::vector<Step> steps{
-        {"2", "0", {{j[1], 1}}, 0, "Undo across a re-creation did not move it back in one move"},
-        {"3", "2", {{j[2], 1}, {j[3], 2}, {j[4], 3}}, 0,
-         "Redo across a re-creation did not send forward-placement moves"},
-        {"4", "1", {}, 1, "Undo of a re-creation sent moves"},
-        {"5", "2", {}, 1, "Redo of a re-creation sent moves"},
+        {"2", "0", 0, "Undo across a re-creation changed content"},
+        {"3", "2", 0, "Redo across a re-creation changed content"},
+        {"4", "1", 1, "Undo of a re-creation did not send one deletion"},
+        {"5", "2", 1, "Redo of a re-creation did not send one creation"},
     };
     NetworkHydraulicDistribution state = *atTwo;
     for (const Step& step : steps) {
@@ -4443,37 +4448,33 @@ void exerciseHydraulicHistoryReorderHttp() {
         const std::optional<NetworkHydraulicDistribution> destination = current();
         const QJsonObject delta = navigated.json.value("historyDelta").toObject();
         const QJsonArray orderedTypes = delta.value("orderedTypes").toArray();
-        QJsonArray expectedMoves;
-        for (const std::pair<QUuid, int>& move : step.moves)
-            expectedMoves.append(QJsonObject{{"type", "HydraulicNodeJunction"},
-                                             {"id", move.first.toString(QUuid::WithoutBraces)},
-                                             {"position", move.second}});
-        // Reference application: deletions, appended creations, then each
-        // move one by one.
-        QList<QUuid> applied = order(state);
+        // Reference application on a set: deletions, then creations.
+        QSet<QUuid> applied;
+        for (const QUuid& id : order(state)) applied.insert(id);
         for (const QJsonValue& value : delta.value("edits").toArray()) {
             const QJsonObject edit = value.toObject();
             const QUuid id(edit.value("id").toString());
-            if (edit.value("afterBase64").isNull()) applied.removeAll(id);
-            else if (edit.value("beforeBase64").isNull()) applied.append(id);
+            if (edit.value("afterBase64").isNull()) applied.remove(id);
+            else if (edit.value("beforeBase64").isNull()) applied.insert(id);
         }
-        for (const QJsonValue& value : delta.value("moves").toArray()) {
-            const QJsonObject move = value.toObject();
-            const qsizetype from = applied.indexOf(QUuid(move.value("id").toString()));
-            check(from >= 0, step.message);
-            applied.move(from, move.value("position").toInt());
-        }
+        QSet<QUuid> expected;
+        if (destination)
+            for (const QUuid& id : order(*destination)) expected.insert(id);
+        QList<QUuid> destinationOrder = destination ? order(*destination) : QList<QUuid>{};
+        QList<QUuid> sortedDestination = destinationOrder;
+        std::sort(sortedDestination.begin(), sortedDestination.end(), aowis::model::canonicalUuidLess);
         check(navigated.status == 200 && destination &&
               navigated.json.value("generation") == QString::number(step.generation.toInt() + 1) &&
-              orderedTypes == QJsonArray{QStringLiteral("HydraulicNodeJunction")} &&
-              delta.value("moves").toArray() == expectedMoves &&
+              delta.value("version") == QJsonValue(3) && !delta.contains("moves") &&
+              (orderedTypes.isEmpty() ||
+               orderedTypes == QJsonArray{QStringLiteral("HydraulicNodeJunction")}) &&
               delta.value("edits").toArray().size() == step.edits &&
               delta.value("fromSha256") == historyDeltaDigestReference(state, orderedTypes) &&
               delta.value("toSha256") == historyDeltaDigestReference(*destination, orderedTypes) &&
-              applied == order(*destination), step.message);
+              applied == expected && destinationOrder == sortedDestination, step.message);
         state = *destination;
     }
-    check(order(state) == order(*atTwo), "History reorder did not return to the saved order");
+    check(order(state) == order(*atTwo), "History did not return to the saved state");
 }
 
 void exerciseHydraulicDraftMembershipHttp() {
@@ -4771,7 +4772,7 @@ void exerciseHydraulicDraftMembershipHttp() {
           "HDB-03d accepted malformed History SHA reconciliation parameters");
     check(sparseRedo.status == 200 && !sparseRedo.json.contains("payloadBase64") &&
           !sparseRedo.json.contains("changes") &&
-          sparseDelta.value("version") == QJsonValue(2) &&
+          sparseDelta.value("version") == QJsonValue(3) &&
           sparseDelta.value("networkId") == networkId &&
           orderedTypes == QJsonArray{QStringLiteral("HydraulicNodeJunction")} &&
           sparseDelta.value("fromSha256") == baseDeltaDigest &&
@@ -4781,7 +4782,7 @@ void exerciseHydraulicDraftMembershipHttp() {
           sparseInsert.value("type") == "HydraulicNodeJunction" &&
           sparseInsert.value("beforeBase64").isNull() &&
           QByteArray::fromBase64(sparseInsert.value("afterBase64").toString().toLatin1()) == encoded &&
-          sparseDelta.value("moves").toArray().isEmpty(),
+          !sparseDelta.contains("moves"),
           "HDB-03d incremental Redo sent unrelated network content or invalid membership delta");
     const Response sparseReplay = client.call("POST", navigatePath, sparseRedoRequest);
     check(sparseReplay.status == 200 && sparseReplay.json.value("generation") == "5" &&
@@ -5123,7 +5124,7 @@ void exerciseHydraulicDraftMembershipHttp() {
     check(crossedForward.status == 200 &&
           !crossedForward.json.contains("payloadBase64") &&
           archivedDelta.value("networkId") == networkId &&
-          archivedDelta.value("version") == QJsonValue(2) &&
+          archivedDelta.value("version") == QJsonValue(3) &&
           // An update changes neither settings nor membership: no collection
           // order is hashed and both digests cover the same settings.
           archivedDelta.value("orderedTypes").toArray().isEmpty() &&
@@ -5135,7 +5136,7 @@ void exerciseHydraulicDraftMembershipHttp() {
               revisedBytes &&
           QByteArray::fromBase64(archivedUpdate.value("afterBase64").toString().toLatin1()) ==
               finalBytes &&
-          archivedDelta.value("moves").toArray().isEmpty(),
+          !archivedDelta.contains("moves"),
           "HDB-03f cross-Commit History navigation did not return a sparse MODEL delta");
     const Response archivedReplay = archiveClient.call("POST", archivedPath, archivedDeltaRequest);
     check(archivedReplay.status == 200 &&

@@ -11,7 +11,12 @@ so a hydraulically unsolvable but referentially consistent network (no
 supply, disconnected parts, solver failure) merges like any other.
 
 For independently modified fields of the **same** canonical hydraulic entity,
-all three historical model records are decoded and compared field by field. A
+all three historical model records are decoded and compared field by field.
+UUID references (pipe endpoints, material, patterns, curves, control targets)
+are ordinary fields: a rewire or material change on one branch combines with
+other field changes on the other branch, and the merged entity's reference
+index is derived from the merged payload. The reference preflight and the
+complete candidate validation then check every target, as for a Commit. A
 field changed on only one side is taken from that side. Identical changes on
 both sides are accepted. Different changes to the same field are reported with
 field names. Nested structs/lists remain atomic merge fields, except the
@@ -70,24 +75,27 @@ same UUID are mutually exclusive. Duplicate, stale, irrelevant and unused
 choices are rejected without writing objects.
 
 Choosing a deleted side means deletion. When a user explicitly selects a
-surviving entity that the other branch removed from membership, the merge now
-finds the **selected side's historical network/collection ownership** and
-restores *only that chosen entity* to a bounded membership chunk. Other objects
-removed on either branch are not resurrected. This also works with multiple
-chosen entities in the same merge. Ambiguous historical ownership, invalid
-references or an invalid hydraulic distribution network cause a conflict **before pack
-writes**; a stale branch head cannot accept an old selection.
+surviving entity that the other branch removed from membership, it stays a
+member of the network and collection where the **selected side** had it.
+Other objects removed on either branch are not resurrected. This also works
+with multiple chosen entities in the same merge. An entity chosen to survive
+without any historical membership, invalid references or an invalid
+hydraulic distribution network cause a conflict **before pack writes**; a
+stale branch head cannot accept an old selection.
 
-Concurrent independent appends/deletions within the same membership chunk are
-merged using three-way UUID membership. When both branches create the same
-initial chunk UUID from a deterministic serial, their distinct member UUIDs
-are combined rather than dropping either branch. Network-root membership
-changes are reconciled similarly, retaining stable original order and
-appending new entries in target-then-source order. **Reordering existing
-members and inserting in the middle are not automatic merges**: such changes
-remain conflicts. A resulting chunk exceeding 256 entries is also a conflict,
-not silently truncated. Complex overlapping chunk deletions may still require
-manual structural resolution.
+**Membership is a set merge and never conflicts.** Collections are sets
+(MODEL canonical UUID order) and membership chunks are storage layout. Any
+concurrent difference of a chunk record (both branches changed it, one
+branch dropped it after deleting its last member, or both created it under
+the same deterministic serial UUID) is only a placeholder;
+`reconcileHydraulicMembership` then rebuilds the membership of every
+network from the three tips: per collection, a member removed on either
+branch is removed and a member added on either branch is kept. Chunks keep
+the target's layout, then the source's; new members fill the last chunk and
+then new chunks of at most 256 members. Chunk overflow, emptied chunks and
+whole-network re-saves (which re-chunk everything) are therefore never merge
+conflicts. Delete-versus-edit of the entity record itself still needs an
+explicit object choice.
 
 **Network-root metadata merges field by field.** When both branches changed
 the network root, MODEL's `hydraulic.network_root` field merge combines
@@ -102,9 +110,10 @@ other branch changed it is the single field `presentation_units`. Choices for
 root fields that do not conflict are rejected. The merged network is
 revalidated as a whole before publication.
 
-Field selections still only resolve true same-field conflicts of existing
-entities with unchanged kinds and outgoing UUID-reference sets. Structural
-selections are whole-record decisions; they do not merge different fields.
+Field selections resolve true same-field conflicts of existing entities with
+unchanged kinds, reference fields included (for example `node_uuid_to`).
+Structural selections are whole-record decisions; they do not merge
+different fields.
 
 ## Publication safety and limitations
 

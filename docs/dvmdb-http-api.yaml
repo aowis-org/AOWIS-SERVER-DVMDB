@@ -378,10 +378,11 @@ paths:
         archived HEAD and return without losing Redo. Immutable HEAD never moves.
         Retrying an identical operation UUIDv7 and original request is
         idempotent. When networkId is provided the first successful response
-        includes historyDelta version 2 (changed entity before/after images,
-        sparse membership moves, orderedTypes, and source/destination
-        SHA-256 over the network settings and the member order of the
-        orderedTypes collections; see docs/history-transport.md) instead of
+        includes historyDelta version 3 (changed entity before/after images,
+        orderedTypes, and source/destination SHA-256 over the network
+        settings and the canonically ordered member sets of the orderedTypes
+        collections; collections are sets, so there are no member moves; see
+        docs/history-transport.md) instead of
         an entire NetworkHydraulicDistribution. It also includes
         annotationDelta version 1 for the network's Distribution annotation
         layer (changed annotation before/after images, insertion positions or

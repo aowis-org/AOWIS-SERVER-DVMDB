@@ -12,6 +12,7 @@
 #include <QByteArray>
 #include <aowis/model/edit/model_edit_transaction.h>
 #include <aowis/model/edit/hydraulic_distribution_root_edit.h>
+#include <aowis/model/serialization/model_codec.h>
 #include <variant>
 #include <type_traits>
 #endif
@@ -788,13 +789,14 @@ QString historyNetworkDigest(const NetworkHydraulicDistribution& network) {
         canonical, QCryptographicHash::Sha256).toHex());
 }
 
-// ---- historyDelta version 2: built from the native changes only ----------
+// ---- historyDelta version 3: built from the native changes only ----------
 //
 // Both drafts share one base revision (History navigation never moves it), so
 // the records that differ are exactly those whose value differs in the two
 // candidate overlays. Members are never decoded: their stored payload is the
-// canonical MODEL image. Collection order is read from the root manifest and
-// membership chunks, and only for collections whose membership changed.
+// canonical MODEL image. Collections are sets (MODEL canonical UUID order), so
+// a delta carries no member positions; the member sets are read from the root
+// manifest and membership chunks, only for collections whose membership changed.
 
 EngineeringCandidateView historyDraftView(ProjectService& service, const WorkingCopyInfo& draft) {
     std::function<std::optional<ModelRecord>(const Key&)> get =
@@ -822,13 +824,13 @@ std::optional<Key> historyMemberNetwork(const EngineeringCandidateView& view, co
     return owner;
 }
 
-// SHA-256 (hex) of: "AOWIS-HISTORY-DELTA-2", then u32be length + network
+// SHA-256 (hex) of: "AOWIS-HISTORY-DELTA-3", then u32be length + network
 // settings image, then for every listed collection (canonical order): u32be
 // length + MODEL type name (UTF-8), u32be member count, 16-byte RFC 4122 UUID
-// of every member in collection order. See docs/history-transport.md.
+// of every member in canonical UUID order. See docs/history-transport.md.
 QString historyDeltaDigest(const QByteArray& settingsImage,
                            const std::vector<std::pair<QString, QList<QUuid>>>& collections) {
-    QByteArray bytes("AOWIS-HISTORY-DELTA-2");
+    QByteArray bytes("AOWIS-HISTORY-DELTA-3");
     const std::function<void(quint32)> u32 = [&bytes](quint32 value) {
         for (int shift = 24; shift >= 0; shift -= 8)
             bytes.append(static_cast<char>((value >> shift) & 0xffU));
@@ -840,7 +842,9 @@ QString historyDeltaDigest(const QByteArray& settingsImage,
         u32(static_cast<quint32>(name.size()));
         bytes.append(name);
         u32(static_cast<quint32>(collection.second.size()));
-        for (const QUuid& member : collection.second) bytes.append(member.toRfc4122());
+        QList<QUuid> members = collection.second;
+        std::sort(members.begin(), members.end(), aowis::model::canonicalUuidLess);
+        for (const QUuid& member : members) bytes.append(member.toRfc4122());
     }
     return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
 }
@@ -905,7 +909,6 @@ QJsonObject changeBasedHistoryNetworkDelta(ProjectService& service, const Workin
     }
 
     QJsonArray edits;
-    QJsonArray moves;
     QJsonArray orderedTypes;
     std::vector<std::pair<QString, QList<QUuid>>> ordersBefore;
     std::vector<std::pair<QString, QList<QUuid>>> ordersAfter;
@@ -941,63 +944,36 @@ QJsonObject changeBasedHistoryNetworkDelta(ProjectService& service, const Workin
         const QSet<QUuid> desiredSet(desired.cbegin(), desired.cend());
         requireInput(sourceSet.size() == projectedSource.size() && desiredSet.size() == desired.size(),
                      "duplicate History collection member");
-        // The list the client holds after the edits: members that stay, in
-        // source order, then the creations in destination order. Built in
-        // one pass each (D5: no removeAt per deletion).
-        QList<QUuid> projected;
-        projected.reserve(desired.size());
+        // Deletions, then creations; changed surviving members are updates.
+        // Neither list carries a position: the client holds a set.
         for (const QUuid& member : projectedSource) {
-            const std::map<Key, std::pair<std::optional<QByteArray>, std::optional<QByteArray>>>::const_iterator
-                found = changed.find(record::keyFromUuid(member));
             if (!desiredSet.contains(member)) {
                 edits.append(historyImageChange(type, member, image(before, member), std::nullopt));
                 continue;
             }
-            projected.append(member);
+            const std::map<Key, std::pair<std::optional<QByteArray>, std::optional<QByteArray>>>::const_iterator
+                found = changed.find(record::keyFromUuid(member));
             if (found != changed.end())
                 edits.append(historyImageChange(type, member, found->second.first, found->second.second));
         }
         for (const QUuid& member : desired)
-            if (!sourceSet.contains(member)) {
+            if (!sourceSet.contains(member))
                 edits.append(historyImageChange(type, member, std::nullopt, image(after, member)));
-                projected.append(member);
-            }
-        // `projected` holds exactly the desired members (both lists are
-        // duplicate-free and every member is in desiredSet).
-        requireInput(projected.size() == desired.size(),
-                     "History membership ordering is inconsistent");
-        // Forward placement, the same moves as moving each desired member in
-        // turn from its later index to its final index, in one pass (D5):
-        // position `index` holds either the first member of `projected` not
-        // yet moved, or a member moved forward to it.
-        QSet<QUuid> placed;
-        qsizetype next = 0;
-        for (qsizetype index = 0; index < desired.size(); ++index) {
-            while (next < projected.size() && placed.contains(projected.at(next))) ++next;
-            requireInput(next < projected.size(), "History membership move verification failed");
-            if (projected.at(next) == desired.at(index)) {
-                ++next;
-                continue;
-            }
-            placed.insert(desired.at(index));
-            moves.append(QJsonObject{{"type", type}, {"id", uuidString(desired.at(index))},
-                                     {"position", static_cast<int>(index)}});
-        }
         orderedTypes.append(type);
         ordersBefore.emplace_back(type, projectedSource);
         ordersAfter.emplace_back(type, desired);
     }
-    return QJsonObject{{"version", 2}, {"networkId", uuidString(networkId)},
+    return QJsonObject{{"version", 3}, {"networkId", uuidString(networkId)},
                        {"fromSha256", historyDeltaDigest(settingsBefore, ordersBefore)},
                        {"toSha256", historyDeltaDigest(settingsAfter, ordersAfter)},
                        {"orderedTypes", orderedTypes},
-                       {"edits", edits}, {"moves", moves}};
+                       {"edits", edits}};
 }
 
 // ---- annotationDelta version 1 (D2) ---------------------------------------
 //
 // The changed members of the network's Distribution annotation layer between
-// the two drafts, built like historyDelta version 2 from the records that
+// the two drafts, built like historyDelta version 3 from the records that
 // differ in the two candidate overlays. Member payloads are the canonical
 // MODEL images and are never decoded. The layer's member order is read from
 // its membership chunks, and only when membership or order changed.

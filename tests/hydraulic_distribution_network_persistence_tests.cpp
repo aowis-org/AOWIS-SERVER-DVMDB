@@ -6,6 +6,7 @@
 #include "aowis/dvmdb/map_annotation_persistence.h"
 #include "aowis/dvmdb/map_annotation_action_replay.h"
 #include <aowis/model/edit/hydraulic_distribution_root_edit.h>
+#include <aowis/model/serialization/model_codec.h>
 
 #include <aowis/dvmdb/model_validation.h>
 
@@ -151,7 +152,12 @@ NetworkHydraulicDistribution completeNetwork() {
     return n;
 }
 
-void compareNetworks(const NetworkHydraulicDistribution& source, const NetworkHydraulicDistribution& result) {
+// Collections are sets: DVMDB reports them in canonical UUID order, whatever
+// order the expected network was built in. The element-wise check below
+// therefore compares against a canonically sorted copy of `expected`.
+void compareNetworks(const NetworkHydraulicDistribution& expected, const NetworkHydraulicDistribution& result) {
+    NetworkHydraulicDistribution source = expected;
+    aowis::model::sortHydraulicDistributionCollections(source);
     require(aowis::dvmdb::ModelCodec<NetworkHydraulicDistribution>::encode(result) ==
             aowis::dvmdb::ModelCodec<NetworkHydraulicDistribution>::encode(source),
             "complete canonical NetworkHydraulicDistribution changed on reload");
@@ -1221,8 +1227,10 @@ void exerciseUuidV7CoordinatedMembershipMerges() {
             require(mergedInitialChunk.has_value(), "UUIDv7 initial-chunk network missing");
             compareNetworks(withoutLabels, *mergedInitialChunk);
 
-            // The conflicting branch changes list order rather than merely
-            // appending; do not discard its change during append reconciliation.
+            // Collections are sets. A whole-network save of a reordered list
+            // rebuilds every chunk under new UUIDs (a pure layout change); a
+            // concurrent append on the other branch still merges, and the
+            // result is the union in canonical order.
             require(repository.createBranch(project, "order-left", "append-left") ==
                     mergedAppendHead &&
                     repository.createBranch(project, "order-right", "append-left") ==
@@ -1235,15 +1243,19 @@ void exerciseUuidV7CoordinatedMembershipMerges() {
             const native::RevisionId orderRight = hydraulic::editHydraulicDistributionNetwork(
                 repository, project, "order-right", baseline.uuid,
                 {{labelC.uuid, hydraulic::HydraulicEntity{labelC}}}, mergedAppendHead, commitMetadata());
-            const std::uint64_t beforeConflict = repository.packSize();
-            const native::MergeResult orderConflict = hydraulic::mergeHydraulicBranches(
+            const native::MergeResult orderMerge = hydraulic::mergeHydraulicBranches(
                 repository, project, "order-left", "order-right",
                 hydraulic::HydraulicMergeSelections{orderLeft, orderRight, {}, {}}, commitMetadata());
-            require(orderConflict.status == native::MergeStatus::Conflicts &&
-                    repository.head(project, "order-left") == orderLeft &&
-                    repository.head(project, "order-right") == orderRight &&
-                    repository.packSize() == beforeConflict,
-                    "UUIDv7 membership reordering was silently discarded or published");
+            require(orderMerge.status == native::MergeStatus::Merged && orderMerge.resultHead &&
+                    repository.head(project, "order-right") == orderRight,
+                    "UUIDv7 relayout and concurrent append did not merge");
+            NetworkHydraulicDistribution withC = combined;
+            withC.curves_generic.append(labelC);
+            const std::optional<NetworkHydraulicDistribution> mergedOrder =
+                hydraulic::loadHydraulicDistributionNetworkAtRevision(
+                    repository, project, *orderMerge.resultHead, baseline.uuid);
+            require(mergedOrder.has_value(), "UUIDv7 relayout merge network missing");
+            compareNetworks(withC, *mergedOrder);
             (void)repository.verifyRepository();
             (void)repository.compact();
         }
@@ -1445,6 +1457,151 @@ void exerciseUuidV7MergeChoiceQualification() {
     std::filesystem::remove_all(folder, ignored);
 }
 
+
+// Collections are sets and UUID references are ordinary merge fields:
+//  * concurrent appends that overflow a shared chunk spill into new chunks;
+//  * one branch emptying (and so dropping) a chunk while the other appends to
+//    it merges to the surviving members;
+//  * a pipe's material changed on one branch and its diameter on the other
+//    keeps both; the same reference field changed differently on both
+//    branches is a named field conflict that a field choice resolves.
+void exerciseUuidV7SetMembershipMerges() {
+    const std::filesystem::path folder = tempDir();
+    const native::ProjectId project = native::ProjectId::generate();
+    NetworkHydraulicDistribution baseline = completeNetwork();
+    for (int ordinal = 0; ordinal < 250; ++ordinal)
+        baseline.curves_generic.append(item<HydraulicCurveGeneric>(20000 + ordinal));
+    baseline.pipe_materials.append(item<HydraulicPipeMaterial>(40));
+    try {
+        native::Repository repository(folder);
+        const native::RevisionId raw = repository.createRootBranch(project, "main", commitMetadata());
+        const native::RevisionId base = hydraulic::saveHydraulicDistributionNetwork(
+            repository, project, "main", baseline, raw, commitMetadata());
+        const std::function<void(const std::string&)> fork = [&](const std::string& name) {
+            require(repository.createBranchAtRevision(project, name, "main", base) == base,
+                    "set-membership merge branch did not start at the base");
+        };
+        const std::function<NetworkHydraulicDistribution(const native::MergeResult&, const char*)> load =
+            [&](const native::MergeResult& result, const char* message) {
+                require(result.status == native::MergeStatus::Merged && result.resultHead, message);
+                const std::optional<NetworkHydraulicDistribution> network =
+                    hydraulic::loadHydraulicDistributionNetworkAtRevision(
+                        repository, project, *result.resultHead, baseline.uuid);
+                require(network.has_value(), message);
+                return *network;
+            };
+
+        // 251 curves fill one chunk; each branch adds ten more (256 + 5 each).
+        fork("overflow-left");
+        fork("overflow-right");
+        std::vector<hydraulic::HydraulicEntityChange> leftAdds;
+        std::vector<hydraulic::HydraulicEntityChange> rightAdds;
+        NetworkHydraulicDistribution overflowExpected = baseline;
+        for (int ordinal = 0; ordinal < 10; ++ordinal) {
+            const HydraulicCurveGeneric left = item<HydraulicCurveGeneric>(30000 + ordinal);
+            const HydraulicCurveGeneric right = item<HydraulicCurveGeneric>(31000 + ordinal);
+            leftAdds.push_back({left.uuid, hydraulic::HydraulicEntity{left}});
+            rightAdds.push_back({right.uuid, hydraulic::HydraulicEntity{right}});
+            overflowExpected.curves_generic.append(left);
+            overflowExpected.curves_generic.append(right);
+        }
+        const native::RevisionId overflowLeft = hydraulic::editHydraulicDistributionNetwork(
+            repository, project, "overflow-left", baseline.uuid, leftAdds, base, commitMetadata());
+        const native::RevisionId overflowRight = hydraulic::editHydraulicDistributionNetwork(
+            repository, project, "overflow-right", baseline.uuid, rightAdds, base, commitMetadata());
+        const NetworkHydraulicDistribution overflowMerged = load(hydraulic::mergeHydraulicBranches(
+            repository, project, "overflow-left", "overflow-right",
+            hydraulic::HydraulicMergeSelections{overflowLeft, overflowRight, {}, {}}, commitMetadata()),
+            "concurrent appends overflowing a chunk did not merge");
+        compareNetworks(overflowExpected, overflowMerged);
+
+        // A one-member collection: the left branch deletes its only member,
+        // which drops the chunk; the right branch appends to that chunk.
+        NetworkHydraulicDistribution single = completeNetwork();
+        single.pipe_materials.append(item<HydraulicPipeMaterial>(40));
+        const native::RevisionId singleBase = hydraulic::saveHydraulicDistributionNetwork(
+            repository, project, "main", single, base, commitMetadata());
+        require(repository.createBranchAtRevision(project, "empty-left", "main", singleBase) == singleBase &&
+                repository.createBranchAtRevision(project, "empty-right", "main", singleBase) == singleBase,
+                "chunk-removal merge branches did not start at the same base");
+        const HydraulicCurveGeneric only = single.curves_generic[0];
+        const HydraulicCurveGeneric added = item<HydraulicCurveGeneric>(32000);
+        const native::RevisionId emptyLeft = hydraulic::editHydraulicDistributionNetwork(
+            repository, project, "empty-left", single.uuid,
+            {{only.uuid, std::nullopt}}, singleBase, commitMetadata());
+        const native::RevisionId emptyRight = hydraulic::editHydraulicDistributionNetwork(
+            repository, project, "empty-right", single.uuid,
+            {{added.uuid, hydraulic::HydraulicEntity{added}}}, singleBase, commitMetadata());
+        const NetworkHydraulicDistribution emptyMerged = load(hydraulic::mergeHydraulicBranches(
+            repository, project, "empty-left", "empty-right",
+            hydraulic::HydraulicMergeSelections{emptyLeft, emptyRight, {}, {}}, commitMetadata()),
+            "dropping a chunk on one branch and appending to it on the other did not merge");
+        NetworkHydraulicDistribution emptyExpected = single;
+        emptyExpected.curves_generic = {added};
+        compareNetworks(emptyExpected, emptyMerged);
+
+        // Reference field on one branch, scalar field on the other.
+        fork("reference-left");
+        fork("reference-right");
+        HydraulicLinkPipe materialPipe = baseline.links_pipes[0];
+        materialPipe.material_uuid = uuid(40);
+        HydraulicLinkPipe diameterPipe = baseline.links_pipes[0];
+        diameterPipe.diameter_mm = 222.0;
+        const native::RevisionId referenceLeft = hydraulic::editHydraulicDistributionNetwork(
+            repository, project, "reference-left", baseline.uuid,
+            {{materialPipe.uuid, hydraulic::HydraulicEntity{materialPipe}}}, base, commitMetadata());
+        const native::RevisionId referenceRight = hydraulic::editHydraulicDistributionNetwork(
+            repository, project, "reference-right", baseline.uuid,
+            {{diameterPipe.uuid, hydraulic::HydraulicEntity{diameterPipe}}}, base, commitMetadata());
+        const NetworkHydraulicDistribution referenceMerged = load(hydraulic::mergeHydraulicBranches(
+            repository, project, "reference-left", "reference-right",
+            hydraulic::HydraulicMergeSelections{referenceLeft, referenceRight, {}, {}}, commitMetadata()),
+            "a reference change and an independent field change of one pipe did not merge");
+        NetworkHydraulicDistribution referenceExpected = baseline;
+        referenceExpected.links_pipes[0].material_uuid = uuid(40);
+        referenceExpected.links_pipes[0].diameter_mm = 222.0;
+        compareNetworks(referenceExpected, referenceMerged);
+
+        // The same reference field rewired differently: a named conflict.
+        fork("rewire-left");
+        fork("rewire-right");
+        HydraulicLinkPipe toTank = baseline.links_pipes[0];
+        toTank.node_uuid_to = uuid(21);
+        HydraulicLinkPipe toReservoir = baseline.links_pipes[0];
+        toReservoir.node_uuid_to = uuid(18);
+        const native::RevisionId rewireLeft = hydraulic::editHydraulicDistributionNetwork(
+            repository, project, "rewire-left", baseline.uuid,
+            {{toTank.uuid, hydraulic::HydraulicEntity{toTank}}}, base, commitMetadata());
+        const native::RevisionId rewireRight = hydraulic::editHydraulicDistributionNetwork(
+            repository, project, "rewire-right", baseline.uuid,
+            {{toReservoir.uuid, hydraulic::HydraulicEntity{toReservoir}}}, base, commitMetadata());
+        hydraulic::HydraulicMergeSelections rewire{rewireLeft, rewireRight, {}, {}};
+        const std::uint64_t beforeConflict = repository.packSize();
+        const native::MergeResult rewireConflict = hydraulic::mergeHydraulicBranches(
+            repository, project, "rewire-left", "rewire-right", rewire, commitMetadata());
+        require(rewireConflict.status == native::MergeStatus::Conflicts &&
+                rewireConflict.conflicts.size() == 1 &&
+                rewireConflict.conflicts.front().reason.find("node_uuid_to") != std::string::npos &&
+                repository.head(project, "rewire-left") == rewireLeft &&
+                repository.packSize() == beforeConflict,
+                "a concurrent rewire of the same pipe end was not a named field conflict");
+        rewire.fields.push_back({toReservoir.uuid, QStringLiteral("node_uuid_to"),
+                                 hydraulic::HydraulicMergeSide::Source});
+        const NetworkHydraulicDistribution rewired = load(hydraulic::mergeHydraulicBranches(
+            repository, project, "rewire-left", "rewire-right", rewire, commitMetadata()),
+            "a field choice did not resolve a rewire conflict");
+        NetworkHydraulicDistribution rewireExpected = baseline;
+        rewireExpected.links_pipes[0].node_uuid_to = uuid(18);
+        compareNetworks(rewireExpected, rewired);
+        (void)repository.verifyRepository();
+    } catch (...) {
+        std::error_code ignored;
+        std::filesystem::remove_all(folder, ignored);
+        throw;
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(folder, ignored);
+}
 
 // UUIDv7 caller-pinned write qualification.
 // Even an empty edit must validate the caller's pinned branch tip before it
@@ -3069,6 +3226,7 @@ int main(int argc, char** argv) {
         exerciseRootFieldMerges();
         exerciseUuidV7CoordinatedMembershipMerges();
         exerciseUuidV7MergeChoiceQualification();
+        exerciseUuidV7SetMembershipMerges();
         exerciseUuidV7CallerPinnedWrites();
         exerciseUuidV7ConcurrentSnapshots();
         exerciseUuidV7ChunkBoundaries();

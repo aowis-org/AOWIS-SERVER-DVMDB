@@ -430,6 +430,11 @@ MergeResolution resolveAnnotationStructure(const Key&,
 
 using SnapshotReader = std::function<std::optional<ModelRecord>(const Key&)>;
 using SnapshotSetter = std::function<void(const Key&, std::optional<ModelRecord>)>;
+using StructuralResolver = std::function<MergeResolution(const Key&,
+    const std::optional<ModelRecord>&, const std::optional<ModelRecord>&,
+    const std::optional<ModelRecord>&)>;
+using BaseReconciler = std::function<std::optional<std::string>(const MergeCandidate&,
+    const SnapshotSetter&, const SnapshotReader&, const SnapshotReader&, const SnapshotReader&)>;
 
 QList<QUuid> memberIds(const AnnotationLayerSnapshot& layer) {
     QList<QUuid> result;
@@ -647,9 +652,19 @@ MergeResult mergeDistributionAnnotationBranches(
         [&selections](MergeOptions& options) {
         // Annotation members are resolved through the hydraulic merge's
         // domain hook (below), which also passes and consumes field choices.
-        options.resolveStructural = resolveAnnotationStructure;
+        // The hydraulic merge already installed its own structural resolver
+        // and membership rebuild (hydraulic chunks): chain, never replace them.
+        const StructuralResolver hydraulicStructure = options.resolveStructural;
+        options.resolveStructural = [hydraulicStructure](const Key& key,
+            const std::optional<ModelRecord>& ancestor, const std::optional<ModelRecord>& target,
+            const std::optional<ModelRecord>& source) {
+            MergeResolution annotation = resolveAnnotationStructure(key, ancestor, target, source);
+            if (annotation.record || !hydraulicStructure) return annotation;
+            return hydraulicStructure(key, ancestor, target, source);
+        };
+        const BaseReconciler hydraulicMembership = options.reconcileWithBase;
         const std::vector<hydraulic::HydraulicObjectChoice> objects = selections.objects;
-        options.reconcileWithBase = [objects](const MergeCandidate& candidate,
+        options.reconcileWithBase = [objects, hydraulicMembership](const MergeCandidate& candidate,
             const SnapshotSetter& set, const SnapshotReader& ancestor,
             const SnapshotReader& target, const SnapshotReader& source) {
             // Internal layer/chunk records are not valid user selections.
@@ -663,6 +678,11 @@ MergeResult mergeDistributionAnnotationBranches(
                         return std::optional<std::string>(
                             "cannot explicitly select internal annotation layer/chunk records");
                 }
+            }
+            if (hydraulicMembership) {
+                const std::optional<std::string> hydraulicError =
+                    hydraulicMembership(candidate, set, ancestor, target, source);
+                if (hydraulicError) return hydraulicError;
             }
             return reconcileAnnotationMembership(candidate, set, ancestor, target, source);
         };

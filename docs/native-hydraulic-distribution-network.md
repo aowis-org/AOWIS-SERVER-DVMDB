@@ -34,8 +34,13 @@ hydraulic network supertype.
 
 * One **network root** record: network metadata (including the optional
   project units, `presentation_units`, a display-only unit set) and the
-  ordered list of membership-chunk UUIDs per collection.
-* **Membership chunks** of at most 256 ordered member UUIDs.
+  list of membership-chunk UUIDs per collection (a storage layout).
+* **Membership chunks** (format version 2) of at most 256 member UUIDs,
+  stored in canonical UUID order. Version 1 chunks are rejected.
+
+Each collection is a **set** (MODEL: canonical ascending UUID order). Which
+chunk holds a member is storage layout only; every load reports a collection
+in canonical UUID order, independent of the chunks.
 * One independently addressed **entity record** per top-level entity.
 * The reverse-reference index answers "who refers to this entity" for
   ownership and deletion checks.
@@ -49,7 +54,7 @@ independent revisioned layer/member records, not in the hydraulic manifest.
 Nested MSX settings and map backdrop data live inside their respective records.
 
 Encoding validates UUID kind and uniqueness, finite values, reference closure,
-membership order and the MODEL value rules. An entity UUID never silently
+canonical chunk order and the MODEL value rules. An entity UUID never silently
 changes its kind.
 
 ## API

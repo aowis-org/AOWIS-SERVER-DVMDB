@@ -13,12 +13,11 @@ network UUID, the exact active/archived target coordinate, operation UUIDv7,
 expected source generation/base and fenced writer identity. DVMDB verifies
 the original MODEL frames and destination, then atomically publishes the
 HEAD-relative private candidate and the cursor. Its HTTP `historyDelta`
-(version 2) contains changed typed entity before/after images (including
-network-root metadata), ordered membership moves across the 17 collections,
-the list `orderedTypes` of collections whose membership changed, and source
-and destination digests `fromSha256` / `toSha256` (below). It does **not**
-return every unchanged entity or a full `NetworkHydraulicDistribution` just
-to Undo one action.
+(version 3) contains changed typed entity before/after images (including
+network-root metadata), the list `orderedTypes` of collections whose
+membership changed, and source and destination digests `fromSha256` /
+`toSha256` (below). It does **not** return every unchanged entity or a full
+`NetworkHydraulicDistribution` just to Undo one action.
 
 The server builds the delta from the native records that differ between the
 source and destination drafts; it never loads or encodes the whole network.
@@ -27,44 +26,41 @@ delta and verifies the destination digest before publishing that candidate
 locally. A distant jump may have a large delta when many entities actually
 differ.
 
-### historyDelta version 2
+### historyDelta version 3
 
 ```json
-{"version": 2, "networkId": "<uuid>",
+{"version": 3, "networkId": "<uuid>",
  "fromSha256": "<hex>", "toSha256": "<hex>",
  "orderedTypes": ["HydraulicNodeJunction", ...],
- "edits": [{"type": "...", "id": "<uuid>", "beforeBase64": ..., "afterBase64": ...}],
- "moves": [{"type": "...", "id": "<uuid>", "position": 3}]}
+ "edits": [{"type": "...", "id": "<uuid>", "beforeBase64": ..., "afterBase64": ...}]}
 ```
+
+The 17 entity collections are **sets** (MODEL: canonical ascending UUID
+order, see `canonicalUuidLess`). Version 3 therefore has no `moves`: a
+member has no position, and the client may keep any in-memory order.
+Version 2 (with order moves) is no longer produced or accepted.
 
 - `edits`: the network-root settings edit first (type
   `hydraulicDistributionRootEditType`, images
   `aowis::model::hydraulicDistributionRootImage`), then per collection in
   canonical order. In a collection listed in `orderedTypes`: deletions and
-  updates in source order, then insertions in destination order. In any
-  other collection: updates only, in UUID byte order.
-- `moves`: unchanged from version 1. Apply deletions, append insertions in
-  edit order, then each move in order (`position` = final index). The moves
-  are a forward placement: for each destination index in turn, if the first
-  member not yet moved is not the one wanted there, the wanted member is
-  moved forward from its later index. So within a collection positions
-  ascend and no member is moved twice or moved from before its final
-  position. The server builds and the GUI applies such a list in one pass
-  per collection (D5); the GUI refuses any other move list.
-- `orderedTypes`: the collections whose membership changed (insertion,
-  deletion or reorder), in canonical collection order.
+  updates, then insertions. In any other collection: updates only, in UUID
+  byte order. The client applies them in any order.
+- `orderedTypes`: the collections whose membership storage changed
+  (insertion, deletion, or a member moved to another chunk), in canonical
+  collection order. A listed collection may have no edits.
 - Digest: SHA-256, lowercase hex, of the byte string
-  1. ASCII `AOWIS-HISTORY-DELTA-2` (no terminator);
+  1. ASCII `AOWIS-HISTORY-DELTA-3` (no terminator);
   2. `u32be(n)` followed by the `n` bytes of
      `aowis::model::hydraulicDistributionRootImage(network)`;
   3. for each type in `orderedTypes`, in the listed order: `u32be(n)` + the
      UTF-8 type name, `u32be(count)`, then the 16-byte RFC 4122 UUID
-     (`QUuid::toRfc4122`) of every member of that collection, in collection
-     order.
+     (`QUuid::toRfc4122`) of every member of that collection, in canonical
+     UUID order (independent of any in-memory order).
 
   `fromSha256` uses the source state and `toSha256` the destination state,
   with the same `orderedTypes`. The GUI computes both from its own network:
-  the settings image plus the member order of the listed collections. All
+  the settings image plus the member sets of the listed collections. All
   other content is checked through the before-images of `edits`.
 
 ### annotationDelta version 1
