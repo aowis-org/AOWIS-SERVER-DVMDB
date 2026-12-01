@@ -34,7 +34,7 @@ agreed and is not required to Commit a network that lacks hydraulic supply.
 | DVMDB `native_store.cpp` | Validates reference targets and rejects deletion of referenced objects |
 | DVMDB `hydraulic_distribution_network_persistence.cpp` | Serializes/loads root, membership chunks and indexed records with MODEL validation |
 | DVMDB `ProjectService::commitWorkingCopy` | Commits a saved, dirty candidate with lease/generation/local HEAD checks and a durable ledger; no solver-success gate |
-| Hydraulic-specific merge path | Has additional domain checks; separate hydraulic feasibility from structural/reference failures when completing Merge qualification |
+| Hydraulic-specific merge path | Validates the merged candidate (and a fast-forwarded source snapshot) with the Commit validator `annotations::validateAnnotationSnapshot`: MODEL references and value rules, ownership, no orphans. No solver, supply or connectivity check |
 
 The native `aowis-dvmdb-hydraulic-distribution-network-tests` includes an unsupplied
 junction-only regression. The GUI transaction test includes an unsupplied

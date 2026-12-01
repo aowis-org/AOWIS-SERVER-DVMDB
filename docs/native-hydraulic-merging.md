@@ -5,10 +5,10 @@
 on the native two-parent revision/merge API while validating the combined
 hydraulic model **before any bytes are appended or the target branch ref moves**.
 The operation returns `MergeStatus::Conflicts` with diagnostics on rejected
-merges. It never changes the source branch. **This describes the present
-strict API, not the agreed long-term rule:** for version-control merges,
-otherwise representable broken hydraulic distribution networks must be allowed, with
-non-blocking diagnostics. See [remaining Merge work](roadmap.md).
+merges. It never changes the source branch. The candidate is validated with
+exactly the rules of a Commit (see [Publication safety](#publication-safety-and-limitations)),
+so a hydraulically unsolvable but referentially consistent network (no
+supply, disconnected parts, solver failure) merges like any other.
 
 For independently modified fields of the **same** canonical hydraulic entity,
 all three historical model records are decoded and compared field by field. A
@@ -118,8 +118,9 @@ against canonically extracted model dependencies. Any failure blocks publication
 The plain `Repository::mergeBranches()` remains a Qt-free generic object merge
 with no **implicit** hydraulic validation. The current AOWIS-specific
 path uses the hydraulic-specific API for branches containing hydraulic
-networks; distinguishing solver feasibility from true model-reference
-integrity in this stricter path remains a Merge-qualification task. **Fast-forwards validate the
+networks; its validator is the Commit validator
+(`annotations::validateAnnotationSnapshot`), with no solver, supply or
+connectivity check. **Fast-forwards validate the
 complete immutable source snapshot before publishing the target reference**;
 an invalid snapshot returns `Conflicts` and leaves both heads and the pack
 unchanged. A source snapshot that is not model-indexed is rejected when a
@@ -127,7 +128,7 @@ validator is supplied. **Up-to-date** results (equal heads or a source already
 incorporated in target history) are no-ops and deliberately do not revalidate
 the existing target. Explicit pinned heads and unused-selection checks still
 run before either result. This API does not implement recursive merge-base
-synthesis, unconstrained multi-object topology reconciliation, or solver
-feasibility validation.
+synthesis or unconstrained multi-object topology reconciliation. It never
+runs a solver.
 Candidate-wide semantic validation still takes O(network size) and is not an
 indexed edit operation.

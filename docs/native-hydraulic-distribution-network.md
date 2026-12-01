@@ -125,16 +125,16 @@ For private drafts the service adds three hydraulic operations:
 
 The native record/index layer requires canonical MODEL data, valid values,
 existing correct-type UUID references and consistent membership. Whole
-network saves and hydraulic-specific merges can run additional domain
-checks. These are distinct from the **hydraulic solver feasibility** of the
+network saves and hydraulic-specific merges apply the same rules (MODEL
+references and value rules, ownership); neither runs a solver or a supply or
+connectivity check. These are distinct from the **hydraulic solver feasibility** of the
 engineering design: a disconnected or unsupplied but referentially
 consistent network is a legitimate snapshot and need not pass an EPANET
 simulation before local Commit.
 
 Permitting deliberately dangling model UUID references has **not** been
 agreed and is not part of normal Save/Commit work. The current reference
-checks remain in force. Remaining HTTP/Standalone verification and the
-future separation of optional hydraulic-merge diagnostics are in the
+checks remain in force. Remaining HTTP/Standalone verification is in the
 [roadmap](roadmap.md).
 
 ## History reconstruction
