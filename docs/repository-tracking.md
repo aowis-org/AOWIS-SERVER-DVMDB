@@ -2,10 +2,10 @@
 
 Every DVMDB catalogue root has its own identity and, once configured, a role.
 It can also remember which remote repositories it knows and the last HEAD it
-observed for each of their branches. This metadata is the groundwork for
-clone, fetch and publish between a personal and a shared DVMDB
-([private working repositories](private-working-repositories.md)); those
-operations themselves are not built yet. The file formats are in
+observed for each of their branches. Fetch and the Publish precondition
+build on it (below); the client-side Fetch/Publish workflow between a
+personal and a shared DVMDB is described in
+[private working repositories](private-working-repositories.md). The file formats are in
 [storage formats](storage-formats.md#catalogue-root).
 
 **None of this is security.** A repository UUID, a role or a configured
@@ -54,8 +54,40 @@ configure an unrelated database by mistake. Native:
 `GET /dvmdb/v1/repository/tracking` returns `repositoryId`, `role`, `remotes`
 and `tracking` (with JSON `null` for observed unborn HEADs). Native:
 `registerRemoteRepository`, `recordRemoteTrackingRef`, `remoteRepositories`,
-`remoteTrackingRefs`. There is no HTTP route for registering remotes or
-recording observations yet.
+`remoteTrackingRefs`.
+
+* `POST /dvmdb/v1/repository/remotes` `{repositoryId, endpoint}` registers a
+  remote (idempotent; 409 on a rebind).
+* `POST /dvmdb/v1/repository/tracking` records an observation:
+  `observedHead` (null = unborn) and `expectedObservedHead` (key missing =
+  never observed, null = observed unborn, UUID = that observation). A
+  revision must already be held in this repository (404 otherwise), so every
+  tracking ref can be merged. Used after a Publish and for unborn branches.
+
+## Fetch
+
+`POST /dvmdb/v1/projects/{id}/remote-fetches` takes a revision bundle of a
+registered remote's branch (headers `X-AOWIS-Remote-Repository-Id`,
+`X-AOWIS-Remote-Branch-Id`, `X-AOWIS-Expected-Tracking-Head`: `absent`,
+`unborn` or the previously observed revision). It verifies the bundle exactly
+like an import, stores its objects and revision UUIDs, creates or moves **no**
+branch, and then records the bundle HEAD as the tracking ref
+(compare-and-swap; 409 `tracking_mismatch`). A remote branch that diverged
+from the local one is thus held side by side. An incremental bundle may use
+any revision held here as its base, typically the previous tracking HEAD.
+Native: `Repository::fetchRevisionBundle`.
+
+The fetched HEAD is merged into the local branch with `POST
+.../hydraulic-merges` and `sourceRevision` instead of `source` (native:
+`MergeOptions::sourceRevision`); the preview (`dryRun`) works the same way.
+
+## Publish precondition
+
+A bundle upload (`POST .../branches/{branch}/bundle`) with
+`X-AOWIS-Expected-Branch-Head` (`absent`, `unborn` or a revision UUIDv7)
+applies only while the target branch is exactly in that state, checked in
+the same project operation as the import; otherwise 409 `head_mismatch` and
+nothing is imported. Import itself still only creates or fast-forwards.
 
 Writes are serialized by the catalogue lock and published atomically; an
 uncertain publication stops further writes until restart. Offline backup and

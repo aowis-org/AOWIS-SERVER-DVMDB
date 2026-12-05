@@ -2693,6 +2693,7 @@ MergeResult mergeHydraulicBranches(Repository& repository, const ProjectId& proj
         [&](const MergeOptions& options) {
             MergeOptions run = options;
             run.dryRun = selections.dryRun;
+            run.sourceRevision = selections.sourceRevision;
             return repository.mergeBranches(project, target, source, metadata,
                 selections.expectedTargetHead, selections.expectedSourceHead, run);
         }, configure, domainResolver);

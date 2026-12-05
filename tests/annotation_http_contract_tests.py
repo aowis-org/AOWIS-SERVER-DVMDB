@@ -48,9 +48,15 @@ def main() -> None:
             r".*?isEngineeringRecordKind\(record\.kind\)"
             r".*?annotations::validateAnnotationSnapshot\(candidate\)",
             "conditional engineering candidate validation was lost")
-    require(routes, r"repository\.importRevisionBundle\(\*project, spool\.fd\(\), branch, limits,"
+    require(routes, r"bundleCandidateValidator\(\) \{"
             r".*?validateEngineeringCandidateIfNeeded\(candidate\)",
+            "HTTP bundle validator lost pre-publication annotation validation")
+    require(routes, r"repository\.importRevisionBundle\(\*project, spooled\.file->fd\(\), branch,"
+            r"\s*limits, nullptr, bundleCandidateValidator\(\)\)",
             "HTTP replication import lost pre-publication annotation validation")
+    require(routes, r"repository\.fetchRevisionBundle\(\*project, spooled\.file->fd\(\), branch,"
+            r"\s*limits, bundleCandidateValidator\(\)\)",
+            "HTTP remote fetch lost pre-publication annotation validation")
     native_store = (Path(__file__).resolve().parents[1] / "src/native_store.cpp").read_text(encoding="utf-8")
     require(native_store, r"invalid imported engineering revision",
             "low-level revision import lost semantic history preflight")

@@ -144,17 +144,18 @@ in private and shared repositories and is idempotent for the same UUIDv7.
 Bundles move history one way and only fast-forward. Because a branch keeps its
 UUIDv7, the same branch cannot be imported a second time under another local
 name. When two repositories have both committed to the same branch, the import
-is refused, and reconciling them needs the Fetch/merge workflow below, which is
-not built yet. Different branches (say a `feature` made in another repository)
+is refused; instead the remote history is **fetched** (stored without moving
+any branch, recorded as a tracking ref) and merged by revision, see
+[repository tracking](repository-tracking.md#fetch). Different branches (say a `feature` made in another repository)
 import side by side and can then be merged with the hydraulic merge. Compaction keeps every
 revision that was ever bound, so imported revision UUIDs stay readable even
 when no branch points at them.
 
-The personal/shared repository workflow (Fetch updates remote-tracking state,
-local Commit, conditional Publish with an expected remote HEAD, provisioning a
-new branch on the remote with its UUIDv7) is specified in
-[private working repositories](private-working-repositories.md) and is not
-built yet. Its rules already constrain bundles: a logical branch keeps its
+The server side of the personal/shared repository workflow exists: Fetch
+into tracking refs, merge by revision, and the conditional Publish
+precondition (`X-AOWIS-Expected-Branch-Head`). The client orchestration
+(GUI) is described in
+[private working repositories](private-working-repositories.md). Its rules already constrain bundles: a logical branch keeps its
 UUIDv7 in every repository, while each repository moves its own HEAD; an absent
 remote branch is not the same as an unborn one; nothing invents a fork point or
 a synthetic first revision.

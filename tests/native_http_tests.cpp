@@ -228,6 +228,21 @@ public:
                               QByteArray::fromStdString(result->get_header_value("Content-Type")),
                               QByteArray::fromStdString(result->get_header_value("Retry-After"))};
     }
+    // A binary POST with extra request headers (fetch and Publish preconditions).
+    BinaryResponse postRaw(const QString& path, const QByteArray& bytes,
+                           const httplib::Headers& headers) {
+        const std::string target = path.toStdString();
+        httplib::Result result = this->client_.Post(target, headers,
+            std::string(bytes.constData(), static_cast<std::size_t>(bytes.size())),
+            "application/vnd.aowis.revision-bundle-v2");
+        if (!result)
+            throw std::runtime_error("HTTP request failed: " + httplib::to_string(result.error()) +
+                                     " (POST " + target + ')');
+        return BinaryResponse{result->status,
+                              QByteArray(result->body.data(), static_cast<qsizetype>(result->body.size())),
+                              QByteArray::fromStdString(result->get_header_value("Content-Type")),
+                              QByteArray::fromStdString(result->get_header_value("Retry-After"))};
+    }
     // Abort a bundle response after its first bytes. The server must release
     // the response's scratch file even on disconnect.
     void abortDownload(const QString& path) {
@@ -548,6 +563,91 @@ void exerciseBundleApi(Client& client, aowis::dvmdb::ProjectService& service,
           "divergent tracking history was overwritten");
     check(receiver.call("GET", to + "/head").json.value("id").toString() == divergentHead,
           "rejected bundle mutated divergent branch");
+
+    // Fetch: the divergent source history is stored next to the local
+    // branch and recorded as a tracking ref; no local branch moves.
+    const QString remoteId = QString::fromStdString(service.repositoryId());
+    const QString remotesPath = QStringLiteral("/dvmdb/v1/repository/remotes");
+    const QJsonObject registration{{"repositoryId", remoteId},
+                                   {"endpoint", QStringLiteral("http://127.0.0.1:%1").arg(client.port())}};
+    check(receiver.call("POST", remotesPath, registration).status == 200 &&
+          receiver.call("POST", remotesPath, registration).status == 200,
+          "remote registration is not idempotent");
+    check(receiver.call("POST", remotesPath, QJsonObject{{"repositoryId", remoteId},
+              {"endpoint", QStringLiteral("http://elsewhere.invalid")}}).status == 409,
+          "remote registration rebound an endpoint");
+    const QString remoteHead = client.call("GET", from + "/head").json.value("id").toString();
+    const std::string sourceBranch = service.branchId(source, "main")->toString();
+    const QString fetchPath = QStringLiteral("/dvmdb/v1/projects/") + sourceId + "/remote-fetches";
+    const BinaryResponse remoteBundle = client.callRaw("GET", from + "/bundle");
+    const std::function<httplib::Headers(const std::string&, const std::string&)> fetchHeaders =
+        [&sourceBranch](const std::string& remote, const std::string& expected) {
+            return httplib::Headers{{"X-AOWIS-Remote-Repository-Id", remote},
+                                    {"X-AOWIS-Remote-Branch-Id", sourceBranch},
+                                    {"X-AOWIS-Expected-Tracking-Head", expected}};
+        };
+    check(receiver.postRaw(fetchPath, remoteBundle.body,
+              fetchHeaders(native::UuidV7::generate().toString(), "absent")).status == 404,
+          "fetch accepted an unregistered remote");
+    check(receiver.postRaw(fetchPath, remoteBundle.body,
+              fetchHeaders(remoteId.toStdString(), native::RevisionId::generate().toString())).status == 409,
+          "fetch accepted a stale tracking observation");
+    const BinaryResponse fetched = receiver.postRaw(fetchPath, remoteBundle.body,
+                                                    fetchHeaders(remoteId.toStdString(), "absent"));
+    const QJsonObject fetchedJson = QJsonDocument::fromJson(fetched.body).object();
+    check(fetched.status == 200 && fetchedJson.value("status").toString() == QStringLiteral("fetched") &&
+          fetchedJson.value("head").toString() == remoteHead &&
+          fetchedJson.value("branchId").toString() == QString::fromStdString(sourceBranch),
+          "remote fetch failed");
+    check(receiver.call("GET", to + "/head").json.value("id").toString() == divergentHead,
+          "remote fetch moved the local branch");
+    const QJsonArray tracking = receiver.call("GET", "/dvmdb/v1/repository/tracking")
+                                    .json.value("tracking").toArray();
+    check(tracking.size() == 1 &&
+          tracking.at(0).toObject().value("observedHeadRevisionId").toString() == remoteHead,
+          "remote fetch did not record the tracking ref");
+    const BinaryResponse refetched = receiver.postRaw(fetchPath, remoteBundle.body,
+        fetchHeaders(remoteId.toStdString(), remoteHead.toStdString()));
+    check(refetched.status == 200 &&
+          QJsonDocument::fromJson(refetched.body).object().value("status").toString() ==
+              QStringLiteral("up_to_date"),
+          "repeated remote fetch is not a no-op");
+    check(receiver.postRaw(fetchPath, remoteBundle.body,
+              fetchHeaders(remoteId.toStdString(), "absent")).status == 409,
+          "fetch ignored an existing tracking observation");
+
+    // Tracking observations: compare-and-swap, revisions must be held here.
+    const QString trackingPath = QStringLiteral("/dvmdb/v1/repository/tracking");
+    const QJsonObject observation{{"remoteRepositoryId", remoteId}, {"projectId", sourceId},
+        {"branchId", QString::fromStdString(sourceBranch)}};
+    QJsonObject unknownRevision = observation;
+    unknownRevision.insert("observedHead", QString::fromStdString(native::RevisionId::generate().toString()));
+    unknownRevision.insert("expectedObservedHead", remoteHead);
+    check(receiver.call("POST", trackingPath, unknownRevision).status == 404,
+          "tracking recorded a revision that is not held");
+    QJsonObject staleRecord = observation;
+    staleRecord.insert("observedHead", divergentHead);
+    check(receiver.call("POST", trackingPath, staleRecord).status == 409,
+          "tracking ignored the expected observation");
+    QJsonObject sameRecord = observation;
+    sameRecord.insert("observedHead", remoteHead);
+    sameRecord.insert("expectedObservedHead", remoteHead);
+    check(receiver.call("POST", trackingPath, sameRecord).status == 200,
+          "repeated tracking observation failed");
+
+    // Publish precondition: the import applies only at the expected HEAD.
+    const BinaryResponse wrongHead = receiver.postRaw(to + "/bundle", bundle.body,
+        httplib::Headers{{"X-AOWIS-Expected-Branch-Head", "unborn"}});
+    check(wrongHead.status == 409 &&
+          QJsonDocument::fromJson(wrongHead.body).object().value("error").toObject()
+              .value("code").toString() == QStringLiteral("head_mismatch"),
+          "bundle import ignored the expected branch HEAD");
+    check(receiver.postRaw(to + "/bundle", bundle.body,
+              httplib::Headers{{"X-AOWIS-Expected-Branch-Head", divergentHead.toStdString()}}).status == 200,
+          "bundle import refused the matching expected branch HEAD");
+    check(receiver.postRaw(to + "/bundle", bundle.body,
+              httplib::Headers{{"X-AOWIS-Expected-Branch-Head", "later"}}).status == 400,
+          "bundle import accepted a malformed expected HEAD");
     recipient.withRepository(source, [](native::Repository& repository) {
         (void)repository.verifyRepository();
     });
@@ -2297,6 +2397,20 @@ void exerciseUuidv7HistoryHttp() {
     check(client.call("GET", modelPath + "/branches/main/head")
                 .json.value("id").toString() == mainAdvancedId,
           "UUIDv7 hydraulic REST merge preview moved the target HEAD");
+    QJsonObject bothSources = hydraulicRequest;
+    bothSources.insert("sourceRevision", otherAdvancedId);
+    check(client.call("POST", hydraulicMergePath, bothSources).status == 400,
+          "UUIDv7 hydraulic REST merge accepted a source branch and a source revision");
+    QJsonObject byRevision{{"target", "main"}, {"sourceRevision", otherAdvancedId},
+                           {"expectedTargetHead", mainAdvancedId}, {"dryRun", true}};
+    const Response revisionPreview = client.call("POST", hydraulicMergePath, byRevision);
+    check(revisionPreview.status == 200 &&
+          revisionPreview.json.value("conflicts") == hydraulicConflict.json.value("conflicts") &&
+          revisionPreview.json.value("sourceHead").toString() == otherAdvancedId,
+          "UUIDv7 hydraulic REST merge by source revision differs from the branch merge");
+    byRevision.insert("expectedSourceHead", mainAdvancedId);
+    check(client.call("POST", hydraulicMergePath, byRevision).status == 400,
+          "UUIDv7 hydraulic REST merge accepted a contradictory expectedSourceHead");
     previewRequest.insert("dryRun", "yes");
     check(client.call("POST", hydraulicMergePath, previewRequest).status == 400,
           "UUIDv7 hydraulic REST merge accepted a non-boolean dryRun");

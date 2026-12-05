@@ -448,12 +448,102 @@ void runForkProvenanceBundle() {
     }
 }
 
+// Fetch: a remote branch that diverged from the local one is verified and
+// stored without moving any local branch, then merged by revision.
+void runFetchDivergedBranch() {
+    Temporary files;
+    const ProjectId project = ProjectId::generate();
+    Repository source(files.path / "source");
+    const RevisionId root = source.createRootBranch(project, "main", commitMetadata());
+    const RevisionId base = source.commit(project, "main", {{key(1), Bytes{10}}}, commitMetadata(), root);
+    Repository target(files.path / "target");
+    {
+        const fs::path path = files.bundle();
+        File transfer(path, O_RDWR | O_CREAT | O_EXCL);
+        source.exportRevisionBundle(project, "main", transfer.fd);
+        File read(path, O_RDONLY);
+        check(target.importRevisionBundle(project, read.fd, "main").head == base,
+              "fetch fixture clone failed");
+    }
+    const RevisionId local = target.commit(project, "main", {{key(5), Bytes{50}}}, commitMetadata(), base);
+    const RevisionId remote = source.commit(project, "main", {{key(6), Bytes{60}}}, commitMetadata(), base);
+    const std::optional<BranchId> mainId = source.branchId("main");
+    check(mainId.has_value(), "fetch fixture branch UUID missing");
+
+    // A plain import refuses the divergent history; a fetch stores it.
+    const fs::path full = files.bundle();
+    {
+        File transfer(full, O_RDWR | O_CREAT | O_EXCL);
+        source.exportRevisionBundle(project, "main", transfer.fd);
+    }
+    expectError([&]() {
+        File read(full, O_RDONLY);
+        (void)target.importRevisionBundle(project, read.fd, "main");
+    }, StorageErrorKind::Conflict, "import replaced divergent local history");
+    expectError([&]() {
+        File read(full, O_RDONLY);
+        (void)target.fetchRevisionBundle(project, read.fd, BranchId::generate());
+    }, StorageErrorKind::Conflict, "fetch accepted a bundle of another branch");
+    {
+        File read(full, O_RDONLY);
+        const RevisionBundleFetch fetched = target.fetchRevisionBundle(project, read.fd, mainId);
+        check(fetched.status == BundleFetchStatus::Fetched && fetched.head == remote &&
+              fetched.branchId == *mainId && fetched.objectsImported > 0,
+              "fetch did not store the remote history");
+    }
+    check(target.head(project, "main") == local && target.readRevision(project, remote).has_value() &&
+          target.listBranches().size() == 1,
+          "fetch moved or created a local branch");
+    {
+        File read(full, O_RDONLY);
+        const RevisionBundleFetch replay = target.fetchRevisionBundle(project, read.fd);
+        check(replay.status == BundleFetchStatus::UpToDate && replay.objectsImported == 0,
+              "fetch replay is not a no-op");
+    }
+
+    // An incremental fetch needs the previously fetched HEAD, not a branch.
+    const RevisionId remoteLater = source.commit(project, "main", {{key(7), Bytes{70}}},
+                                                 commitMetadata(), remote);
+    {
+        const fs::path delta = files.bundle();
+        File transfer(delta, O_RDWR | O_CREAT | O_EXCL);
+        source.exportIncrementalRevisionBundle(project, "main", remote, transfer.fd);
+        File read(delta, O_RDONLY);
+        const RevisionBundleFetch fetched = target.fetchRevisionBundle(project, read.fd, mainId);
+        check(fetched.status == BundleFetchStatus::Fetched && fetched.head == remoteLater &&
+              target.head(project, "main") == local,
+              "incremental fetch from the fetched HEAD failed");
+    }
+
+    // Merge the fetched remote HEAD into the local branch.
+    MergeOptions bySource;
+    bySource.sourceRevision = remoteLater;
+    expectError([&]() {
+        (void)target.mergeBranches(project, "main", "main", commitMetadata(), local, remoteLater, bySource);
+    }, StorageErrorKind::InvalidInput, "merge accepted both a source branch and a revision");
+    MergeOptions unknown;
+    unknown.sourceRevision = RevisionId::generate();
+    expectError([&]() {
+        (void)target.mergeBranches(project, "main", "", commitMetadata(), local, std::nullopt, unknown);
+    }, StorageErrorKind::NotFound, "merge accepted an unknown source revision");
+    const MergeResult merged = target.mergeBranches(project, "main", "", commitMetadata(),
+                                                    local, remoteLater, bySource);
+    check(merged.status == MergeStatus::Merged && merged.resultHead &&
+          merged.sourceHead == remoteLater && target.head(project, "main") == *merged.resultHead,
+          "merging the fetched remote HEAD failed");
+    check(target.revisionReachableFrom(project, *merged.resultHead, local) &&
+          target.revisionReachableFrom(project, *merged.resultHead, remoteLater),
+          "merge revision lacks a parent");
+    check(target.verifyRepository().revisions >= 6, "fetched repository did not verify");
+}
+
 } // namespace
 
 int main() {
     try {
         run();
         runForkProvenanceBundle();
+        runFetchDivergedBranch();
         std::cout << "UUIDv7 full-revision bundle replication passed\n";
     } catch (const std::exception& error) {
         std::cerr << "UUIDv7 full-revision bundle replication FAILED: " << error.what() << '\n';

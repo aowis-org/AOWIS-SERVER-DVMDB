@@ -230,6 +230,10 @@ struct HydraulicMergeSelections {
     // Merge preview: the same merge, but nothing is written or published; the
     // result carries MergeResult::differences (see describeHydraulicMergePreview).
     bool dryRun = false;
+    // Merge this locally held revision (for example a fetched remote HEAD,
+    // see Repository::fetchRevisionBundle) instead of a source branch:
+    // the source branch name must be empty and expectedSourceHead equal to it.
+    std::optional<RevisionId> sourceRevision;
 };
 
 // How one entity changed relative to the merge base.

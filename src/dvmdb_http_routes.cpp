@@ -79,6 +79,9 @@ const char* const routeProjectDelete = "/dvmdb/v1/projects/:id/delete";
 const char* const routeBranchDelete = "/dvmdb/v1/projects/:id/branch-ids/:branchId/delete";
 const char* const routeBranchTruncate = "/dvmdb/v1/projects/:id/branch-ids/:branchId/truncate";
 const char* const routeRevisionBundle = "/dvmdb/v1/projects/:id/branches/:branch/bundle";
+const char* const routeRemoteFetches = "/dvmdb/v1/projects/:id/remote-fetches";
+const char* const routeRepositoryRemotes = "/dvmdb/v1/repository/remotes";
+const char* const routeRepositoryTracking = "/dvmdb/v1/repository/tracking";
 const char* const revisionBundleMime = "application/vnd.aowis.revision-bundle-v2";
 const char* const routeNetworks = "/dvmdb/v1/projects/:id/branches/:branch/networks";
 const char* const routeEdits = "/dvmdb/v1/projects/:id/branches/:branch/networks/:network/edits";
@@ -1242,7 +1245,8 @@ std::optional<std::size_t> jsonBodyLimit(const httplib::Request& request) {
     const std::string& route = request.matched_route;
     if (route == routeProjects || route == routeBranches ||
         route == routeProjectDelete || route == routeBranchDelete || route == routeBranchTruncate ||
-        route == routeRepositoryRole || route == routeWorkingCopies || route == routeWorkingCopyLease ||
+        route == routeRepositoryRole || route == routeRepositoryRemotes ||
+        route == routeRepositoryTracking || route == routeWorkingCopies || route == routeWorkingCopyLease ||
         route == routeWorkingCopyInitializeNetwork ||
         route == routeWorkingCopyHistoryNavigate ||
         route == routeWorkingCopyRelease || route == routeWorkingCopyDiscard) return maxJsonSmallBytes;
@@ -1591,6 +1595,111 @@ void verifyEditImages(ProjectService& service, const WorkingCopyInfo& draft,
 }
 #endif
 
+// Expected state of a ref in a header: "absent" (no such branch / never
+// observed), "unborn" (present without a revision) or a revision UUIDv7.
+struct ExpectedRef {
+    enum class State { Absent, Unborn, Revision };
+    State state = State::Absent;
+    std::optional<RevisionId> revision;
+};
+
+std::optional<ExpectedRef> expectedRefHeader(const httplib::Request& request, const char* header) {
+    if (!request.has_header(header)) return std::nullopt;
+    requireInput(request.get_header_value_count(header) == 1,
+                 "expected-ref header must appear exactly once");
+    const std::string value = request.get_header_value(header);
+    if (value == "absent") return ExpectedRef{ExpectedRef::State::Absent, std::nullopt};
+    if (value == "unborn") return ExpectedRef{ExpectedRef::State::Unborn, std::nullopt};
+    const std::optional<RevisionId> revision = RevisionId::parse(value);
+    requireInput(revision.has_value(), "expected-ref header must be absent, unborn or a revision UUIDv7");
+    return ExpectedRef{ExpectedRef::State::Revision, revision};
+}
+
+// A rejection before the bundle body was read: the connection is closed.
+bool bundleDeclaredTooLarge(const httplib::Request& request, httplib::Response& response,
+                            BundleLimits limits) {
+    const std::optional<std::uint64_t> length = declaredLength(request);
+    if (!length || limits.maxBytes == 0 || *length <= limits.maxBytes) return false;
+    sendAndClose(response, errorReply(413, "transfer_too_large",
+                                      QStringLiteral("revision bundle exceeds transfer limit")));
+    return true;
+}
+
+// An uploaded revision bundle, spooled to scratch space while one staging
+// reservation is held.
+struct SpooledBundle {
+    std::optional<TransferStagingBudget::Reservation> reservation;
+    std::optional<ScratchFile> file;
+};
+
+// Spools the request body under the transfer limit. False when a reply was
+// already sent (staging busy, too large, incomplete body).
+bool spoolRevisionBundle(httplib::Response& response,
+                         const httplib::ContentReader& reader, ProjectService& service,
+                         const std::string& projectId, BundleLimits limits,
+                         TransferStagingBudget& stagingBudget, SpooledBundle& spooled,
+                         bool& bodyConsumed) {
+    spooled.reservation = stagingBudget.reserve(limits.maxBytes);
+    if (!spooled.reservation) {
+        sendAndClose(response, errorReply(503, "staging_busy",
+                                          QStringLiteral("revision bundle staging capacity exhausted")));
+        response.set_header("Retry-After", "1");
+        return false;
+    }
+    spooled.file.emplace(service.createScratchFile(projectId));
+    const int fd = spooled.file->fd();
+    std::uint64_t received = 0;
+    bool tooLarge = false;
+    std::optional<int> writeError;
+    const bool complete = reader([&](const char* data, std::size_t size) {
+        if (limits.maxBytes != 0 && size > limits.maxBytes - std::min(received, limits.maxBytes)) {
+            tooLarge = true;
+            return false;
+        }
+        std::size_t done = 0;
+        while (done < size) {
+            const ssize_t written = sys::pwrite(fd, data + done, size - done,
+                                             static_cast<off_t>(received + done));
+            if (written < 0 && errno == EINTR) continue;
+            if (written <= 0) {
+                writeError = written == 0 ? EIO : errno;
+                return false;
+            }
+            done += static_cast<std::size_t>(written);
+        }
+        received += size;
+        return true;
+    });
+    bodyConsumed = complete;
+    if (tooLarge) {
+        sendAndClose(response, errorReply(413, "transfer_too_large",
+                                          QStringLiteral("revision bundle exceeds transfer limit")));
+        return false;
+    }
+    if (writeError) {
+        errno = *writeError;
+        throwSystemError("spool revision bundle");
+    }
+    if (!complete) {
+        response.set_header("Connection", "close");
+        return false;
+    }
+    requireInput(received != 0, "empty revision bundle");
+    return true;
+}
+
+// The Commit validator for imported engineering revisions; none without
+// hydraulic support (the import then refuses engineering revisions).
+std::function<std::optional<std::string>(const MergeCandidate&)> bundleCandidateValidator() {
+#ifdef AOWIS_DVMDB_HTTP_WITH_HYDRAULIC
+    return [](const MergeCandidate& candidate) {
+        return validateEngineeringCandidateIfNeeded(candidate);
+    };
+#else
+    return {};
+#endif
+}
+
 void registerBundleRoutes(httplib::Server& server, ProjectService& service, BundleLimits limits,
                           const std::shared_ptr<TransferStagingBudget>& stagingBudget) {
     // Only AOWREV21/22 bundles are exposed over HTTP. The catalogue project
@@ -1689,72 +1798,40 @@ void registerBundleRoutes(httplib::Server& server, ProjectService& service, Bund
                 sendAndClose(response, *pin);
                 return;
             }
-            const std::optional<std::uint64_t> length = declaredLength(request);
-            if (length && limits.maxBytes != 0 && *length > limits.maxBytes) {
-                sendAndClose(response, errorReply(413, "transfer_too_large",
-                                                  QStringLiteral("revision bundle exceeds transfer limit")));
-                return;
-            }
+            // Publish: the import applies only while the branch is exactly
+            // in the state the publisher last observed (compare-and-swap).
+            const std::optional<ExpectedRef> expectedHead =
+                expectedRefHeader(request, "X-AOWIS-Expected-Branch-Head");
+            if (bundleDeclaredTooLarge(request, response, limits)) return;
             ProjectService::Operation operation = service.reserveOperation(id);
-            std::optional<TransferStagingBudget::Reservation> reservation =
-                stagingBudget->reserve(limits.maxBytes);
-            if (!reservation) {
-                sendAndClose(response, errorReply(503, "staging_busy",
-                                                  QStringLiteral("revision bundle staging capacity exhausted")));
-                response.set_header("Retry-After", "1");
+            SpooledBundle spooled;
+            if (!spoolRevisionBundle(response, reader, service, id, limits,
+                                     *stagingBudget, spooled, bodyConsumed))
                 return;
-            }
-            ScratchFile spool = service.createScratchFile(id);
-            std::uint64_t received = 0;
-            bool tooLarge = false;
-            std::optional<int> writeError;
-            const bool complete = reader([&](const char* data, std::size_t size) {
-                if (limits.maxBytes != 0 && size > limits.maxBytes - std::min(received, limits.maxBytes)) {
-                    tooLarge = true;
-                    return false;
-                }
-                std::size_t done = 0;
-                while (done < size) {
-                    const ssize_t written = sys::pwrite(spool.fd(), data + done, size - done,
-                                                     static_cast<off_t>(received + done));
-                    if (written < 0 && errno == EINTR) continue;
-                    if (written <= 0) {
-                        writeError = written == 0 ? EIO : errno;
-                        return false;
-                    }
-                    done += static_cast<std::size_t>(written);
-                }
-                received += size;
-                return true;
-            });
-            bodyConsumed = complete;
-            if (tooLarge) {
-                sendAndClose(response, errorReply(413, "transfer_too_large",
-                                                  QStringLiteral("revision bundle exceeds transfer limit")));
-                return;
-            }
-            if (writeError) {
-                errno = *writeError;
-                throwSystemError("spool revision bundle");
-            }
-            if (!complete) {
-                response.set_header("Connection", "close");
-                return;
-            }
-            requireInput(received != 0, "empty revision bundle");
             std::optional<RevisionBundleImport> imported;
+            bool headMismatch = false;
             service.withRepository(operation, [&](Repository& repository) {
-                imported = repository.importRevisionBundle(*project, spool.fd(), branch, limits,
-                    nullptr,
-#ifdef AOWIS_DVMDB_HTTP_WITH_HYDRAULIC
-                    [](const MergeCandidate& candidate) {
-                        return validateEngineeringCandidateIfNeeded(candidate);
+                if (expectedHead) {
+                    const bool present = repository.hasBranch(branch);
+                    const std::optional<RevisionId> current =
+                        present ? repository.optionalHead(*project, branch) : std::nullopt;
+                    switch (expectedHead->state) {
+                    case ExpectedRef::State::Absent: headMismatch = present; break;
+                    case ExpectedRef::State::Unborn: headMismatch = !present || current.has_value(); break;
+                    case ExpectedRef::State::Revision:
+                        headMismatch = !present || current != expectedHead->revision;
+                        break;
                     }
-#else
-                    {}
-#endif
-                );
+                    if (headMismatch) return;
+                }
+                imported = repository.importRevisionBundle(*project, spooled.file->fd(), branch,
+                    limits, nullptr, bundleCandidateValidator());
             });
+            if (headMismatch) {
+                send(response, errorReply(409, "head_mismatch",
+                     QStringLiteral("branch HEAD differs from the expected HEAD")));
+                return;
+            }
             const QString status = imported->status == BundleImportStatus::Created ?
                 QStringLiteral("created") : imported->status == BundleImportStatus::FastForward ?
                 QStringLiteral("fast_forward") : QStringLiteral("up_to_date");
@@ -1768,7 +1845,84 @@ void registerBundleRoutes(httplib::Server& server, ProjectService& service, Bund
         }
     });
 
-
+    // Fetch: verify and store a remote branch's history WITHOUT moving any
+    // local branch, then record the observed remote HEAD (tracking ref,
+    // compare-and-swap on the previous observation). The fetched HEAD can be
+    // merged with hydraulic-merges sourceRevision.
+    server.Post(routeRemoteFetches, [&service, limits, stagingBudget](
+        const httplib::Request& request, httplib::Response& response,
+        const httplib::ContentReader& reader) {
+        bool bodyConsumed = false;
+        try {
+            const std::string id = pathParam(request, "id");
+            const std::optional<ProjectId> project = ProjectId::parse(id);
+            requireInput(project.has_value(), "project must be UUIDv7");
+            requireInput(request.params.empty(), "remote fetch does not accept query parameters");
+            if (const std::optional<Reply> pin = repositoryPinFailure(request, service)) {
+                sendAndClose(response, *pin);
+                return;
+            }
+            const char* const remoteHeader = "X-AOWIS-Remote-Repository-Id";
+            const char* const branchHeader = "X-AOWIS-Remote-Branch-Id";
+            requireInput(request.get_header_value_count(remoteHeader) == 1 &&
+                         request.get_header_value_count(branchHeader) == 1,
+                         "remote fetch needs one remote repository and one branch header");
+            const std::string remote = request.get_header_value(remoteHeader);
+            requireInput(UuidV7::parse(remote).has_value(), "remote repository must be UUIDv7");
+            const std::optional<BranchId> branch = BranchId::parse(request.get_header_value(branchHeader));
+            requireInput(branch.has_value(), "remote branch must be UUIDv7");
+            const std::optional<ExpectedRef> expected =
+                expectedRefHeader(request, "X-AOWIS-Expected-Tracking-Head");
+            requireInput(expected.has_value(), "remote fetch needs X-AOWIS-Expected-Tracking-Head");
+            // absent: never observed; unborn: observed without a revision.
+            const std::optional<std::optional<RevisionId>> expectedObserved =
+                expected->state == ExpectedRef::State::Absent
+                    ? std::nullopt
+                    : std::optional<std::optional<RevisionId>>(expected->revision);
+            const std::vector<RemoteRepository> remotes = service.remoteRepositories();
+            if (std::none_of(remotes.begin(), remotes.end(), [&remote](const RemoteRepository& known) {
+                    return known.repositoryId == remote; })) {
+                sendAndClose(response, errorReply(404, "remote_not_registered",
+                                                  QStringLiteral("remote repository is not registered")));
+                return;
+            }
+            // Fail fast on a stale observation; the record below is the
+            // authoritative compare-and-swap.
+            std::optional<std::optional<RevisionId>> current;
+            for (const RemoteTrackingRef& ref : service.remoteTrackingRefs())
+                if (ref.remoteRepositoryId == remote && ref.projectId == id &&
+                    ref.branchId == branch->toString())
+                    current = ref.observedHead;
+            if (current != expectedObserved) {
+                sendAndClose(response, errorReply(409, "tracking_mismatch",
+                                                  QStringLiteral("remote tracking HEAD changed")));
+                return;
+            }
+            if (bundleDeclaredTooLarge(request, response, limits)) return;
+            ProjectService::Operation operation = service.reserveOperation(id);
+            SpooledBundle spooled;
+            if (!spoolRevisionBundle(response, reader, service, id, limits,
+                                     *stagingBudget, spooled, bodyConsumed))
+                return;
+            std::optional<RevisionBundleFetch> fetched;
+            service.withRepository(operation, [&](Repository& repository) {
+                fetched = repository.fetchRevisionBundle(*project, spooled.file->fd(), branch,
+                                                         limits, bundleCandidateValidator());
+            });
+            service.recordRemoteTrackingRef(
+                RemoteTrackingRef{remote, id, branch->toString(), fetched->head}, expectedObserved);
+            send(response, Reply{200, QJsonObject{
+                {"status", fetched->status == BundleFetchStatus::Fetched
+                               ? QStringLiteral("fetched") : QStringLiteral("up_to_date")},
+                {"remoteRepositoryId", QString::fromStdString(remote)},
+                {"branchId", QString::fromStdString(fetched->branchId.toString())},
+                {"head", QString::fromStdString(fetched->head.toString())},
+                {"objectsImported", static_cast<qint64>(fetched->objectsImported)}}});
+        } catch (...) {
+            if (bodyConsumed) send(response, failureReply(std::current_exception()));
+            else sendAndClose(response, failureReply(std::current_exception()));
+        }
+    });
 }
 
 #ifdef AOWIS_DVMDB_HTTP_WITH_HYDRAULIC
@@ -1902,19 +2056,34 @@ void registerHydraulicRoutes(httplib::Server& server, ProjectService& service) {
         guarded(response, [&]() {
             const ProjectId project = requestProject(request);
             const QJsonObject object = parseBody(request, maxJsonMergeBytes);
-            requireKeys(object, {"target", "source", "expectedTargetHead", "expectedSourceHead",
-                                 "fieldChoices", "objectChoices", "author", "message", "dryRun"});
+            requireKeys(object, {"target", "source", "sourceRevision", "expectedTargetHead",
+                                 "expectedSourceHead", "fieldChoices", "objectChoices", "author",
+                                 "message", "dryRun"});
+            // The source is a branch, or a locally held revision such as a
+            // fetched remote HEAD (tracking ref).
+            const bool byRevision = object.contains("sourceRevision");
+            requireInput(byRevision != object.contains("source"),
+                         "hydraulic merge needs exactly one of source and sourceRevision");
             const std::string target = requiredString(object, "target");
-            const std::string source = requiredString(object, "source");
-            requireInput(target != source, "hydraulic merge requires different branches");
+            const std::string source = byRevision ? std::string() : requiredString(object, "source");
+            requireInput(byRevision || target != source, "hydraulic merge requires different branches");
+            const std::optional<RevisionId> sourceRevision = byRevision
+                ? std::optional<RevisionId>(parseRevisionId(requiredString(object, "sourceRevision")))
+                : std::nullopt;
+            requireInput(!byRevision || !object.contains("expectedSourceHead") ||
+                         parseRevisionId(requiredString(object, "expectedSourceHead")) == *sourceRevision,
+                         "expectedSourceHead must equal sourceRevision");
             requireInput(!object.contains("dryRun") || object.value("dryRun").isBool(),
                          "dryRun must be a boolean");
             const bool dryRun = object.value("dryRun").toBool(false);
-            const CommitMetadata metadata =
-                parseCommitMetadata(object, "Merge " + source + " into " + target);
+            const CommitMetadata metadata = parseCommitMetadata(object,
+                "Merge " + (byRevision ? "revision " + sourceRevision->toString() : source) +
+                " into " + target);
             hydraulic::HydraulicMergeSelections selections{
                 parseRevisionId(requiredString(object, "expectedTargetHead")),
-                parseRevisionId(requiredString(object, "expectedSourceHead")), {}, {}};
+                byRevision ? *sourceRevision
+                           : parseRevisionId(requiredString(object, "expectedSourceHead")), {}, {}};
+            selections.sourceRevision = sourceRevision;
             requireInput(!object.contains("fieldChoices") || object.value("fieldChoices").isArray(),
                          "fieldChoices must be an array");
             requireInput(!object.contains("objectChoices") || object.value("objectChoices").isArray(),
@@ -2205,7 +2374,7 @@ void registerRoutes(httplib::Server& server, ProjectService& service,
     });
     // Read-only VC-03 repository-qualified tracking metadata. The registry
     // is configuration, not proof of endpoint identity or authorization.
-    server.Get("/dvmdb/v1/repository/tracking", [&service](const httplib::Request&,
+    server.Get(routeRepositoryTracking, [&service](const httplib::Request&,
                                                             httplib::Response& response) {
         guarded(response, [&]() {
             const RepositoryRole role = service.repositoryRole();
@@ -2232,6 +2401,73 @@ void registerRoutes(httplib::Server& server, ProjectService& service,
                 {"repositoryId", QString::fromStdString(service.repositoryId())},
                 {"modelCodecFingerprint", QString::fromLatin1(AOWIS_MODEL_CODEC_FINGERPRINT)},
                 {"role", roleName}, {"remotes", remotes}, {"tracking", tracked}}};
+        });
+    });
+    // Remote registry: a remote repository UUIDv7 with its endpoint (a
+    // connection hint, not an identity proof). Idempotent; an existing UUID
+    // is never rebound to another endpoint (409).
+    server.Post(routeRepositoryRemotes, [&service](const httplib::Request& request,
+                                                   httplib::Response& response) {
+        guarded(response, [&]() {
+            const QJsonObject body = parseBody(request, maxJsonSmallBytes);
+            requireKeys(body, {"repositoryId", "endpoint"});
+            const std::string remote = requiredString(body, QStringLiteral("repositoryId"));
+            const std::string endpoint = requiredString(body, QStringLiteral("endpoint"));
+            requireInput(UuidV7::parse(remote).has_value(), "repositoryId must be a UUIDv7");
+            service.registerRemoteRepository(remote, endpoint);
+            return Reply{200, QJsonObject{{"repositoryId", QString::fromStdString(remote)},
+                                          {"endpoint", QString::fromStdString(endpoint)}}};
+        });
+    });
+    // Record an observed remote branch HEAD (compare-and-swap). For a
+    // revision, the revision must already be held here (fetch or Publish
+    // first): every tracking ref can be merged. observedHead null = the
+    // remote branch is unborn. expectedObservedHead: key missing = never
+    // observed, null = observed unborn, UUID = that observation.
+    server.Post(routeRepositoryTracking, [&service](const httplib::Request& request,
+                                                    httplib::Response& response) {
+        guarded(response, [&]() {
+            const QJsonObject body = parseBody(request, maxJsonSmallBytes);
+            requireKeys(body, {"remoteRepositoryId", "projectId", "branchId", "observedHead",
+                               "expectedObservedHead"});
+            const std::string remote = requiredString(body, QStringLiteral("remoteRepositoryId"));
+            const std::string projectId = requiredString(body, QStringLiteral("projectId"));
+            const std::string branchId = requiredString(body, QStringLiteral("branchId"));
+            requireInput(UuidV7::parse(remote) && ProjectId::parse(projectId) &&
+                         BranchId::parse(branchId), "tracking IDs must be UUIDv7");
+            requireInput(body.contains("observedHead"), "observedHead is required (null or UUIDv7)");
+            const std::function<std::optional<RevisionId>(const QString&)> nullableRevision =
+                [&body](const QString& key) -> std::optional<RevisionId> {
+                    const QJsonValue value = body.value(key);
+                    if (value.isNull()) return std::nullopt;
+                    requireInput(value.isString(), "revision must be null or a UUIDv7 string");
+                    return parseRevisionId(value.toString().toStdString());
+                };
+            const std::optional<RevisionId> observed = nullableRevision(QStringLiteral("observedHead"));
+            const std::optional<std::optional<RevisionId>> expected =
+                body.contains("expectedObservedHead")
+                    ? std::optional<std::optional<RevisionId>>(
+                          nullableRevision(QStringLiteral("expectedObservedHead")))
+                    : std::nullopt;
+            if (observed) {
+                const ProjectId project = *ProjectId::parse(projectId);
+                bool held = false;
+                service.withRepository(projectId, [&](Repository& repository) {
+                    held = repository.readRevision(project, *observed).has_value();
+                });
+                if (!held)
+                    throw ProjectError(ProjectErrorKind::NotFound,
+                                       "observed revision is not held here; fetch it first");
+            }
+            service.recordRemoteTrackingRef(RemoteTrackingRef{remote, projectId, branchId, observed},
+                                            expected);
+            return Reply{200, QJsonObject{
+                {"remoteRepositoryId", QString::fromStdString(remote)},
+                {"projectId", QString::fromStdString(projectId)},
+                {"branchId", QString::fromStdString(branchId)},
+                {"observedHeadRevisionId", observed
+                    ? QJsonValue(QString::fromStdString(observed->toString()))
+                    : QJsonValue(QJsonValue::Null)}}};
         });
     });
     // One-time, idempotent repository-role configuration for an explicitly

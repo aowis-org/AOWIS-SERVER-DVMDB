@@ -199,6 +199,11 @@ struct MergeOptions {
     // rebuild, reference preflight, validation) and report the result with
     // MergeResult::differences, but write no objects and publish nothing.
     bool dryRun = false;
+    // Merge a locally held immutable revision instead of a branch HEAD, for
+    // example a remote HEAD brought in by fetchRevisionBundle (a tracking
+    // ref). The `source` branch name must then be empty; expectedSource, if
+    // given, must equal it. The source is never moved or recorded.
+    std::optional<RevisionId> sourceRevision;
     // Return a nonempty diagnostic on semantic failure. Invoked on divergent
     // candidate merges AND fast-forwards (against the immutable source tip)
     // before any object bytes or branch refs are written. Up-to-date merges
@@ -251,6 +256,16 @@ struct BundleImportProfile {
 struct RevisionBundleImport {
     BundleImportStatus status = BundleImportStatus::UpToDate;
     RevisionId head;
+    std::uint64_t objectsImported = 0;
+};
+
+// Fetch: a bundle's revisions are verified and stored, but no local branch
+// is created or moved (see Repository::fetchRevisionBundle).
+enum class BundleFetchStatus { Fetched, UpToDate };
+struct RevisionBundleFetch {
+    BundleFetchStatus status = BundleFetchStatus::UpToDate;
+    BranchId branchId;   // the bundle's (remote) branch UUIDv7
+    RevisionId head;     // the bundle's HEAD, now held locally
     std::uint64_t objectsImported = 0;
 };
 
@@ -626,6 +641,21 @@ public:
                                                   const std::function<std::optional<std::string>(const MergeCandidate&)>&
                                                       validate = {});
 
+    // Fetch: the same verification as importRevisionBundle (objects,
+    // ancestry, provenance, MODEL validation), then the objects are stored
+    // and the revision UUIDs bound, but NO branch is created or moved, so a
+    // remote branch that diverged from the local one can be held side by
+    // side and merged (MergeOptions::sourceRevision). An incremental bundle
+    // needs its base revision locally (any bound revision, for example the
+    // previously fetched remote HEAD), not as the HEAD of a local branch.
+    // UpToDate when the HEAD revision is already held with the same digest.
+    // expectedBranch: the bundle must carry this branch UUIDv7 (Conflict).
+    RevisionBundleFetch fetchRevisionBundle(const ProjectId& expectedProject, int fd,
+                                            std::optional<BranchId> expectedBranch = std::nullopt,
+                                            BundleLimits limits = {},
+                                            const std::function<std::optional<std::string>(const MergeCandidate&)>&
+                                                validate = {});
+
     // Scratch space on the repository's filesystem (see ScratchFile).
     ScratchFile createScratchFile();
     const std::filesystem::path& scratchDirectory() const noexcept;
@@ -733,6 +763,12 @@ private:
     // Encoded bundle size and object count for a tip and optional base.
     std::pair<std::uint64_t, std::uint64_t> bundleSizeLocked(
         const Hash& tipHash, const std::optional<Hash>& baseHash, bool provenance);
+    // Shared body of importRevisionBundle (localBranch set) and
+    // fetchRevisionBundle (localBranch empty: no branch is touched).
+    RevisionBundleImport importRevisionBundleLocked(const ProjectId& expectedProject, int fd,
+        std::string_view localBranch, BundleLimits limits, BundleImportProfile* profile,
+        const std::function<std::optional<std::string>(const MergeCandidate&)>& validate,
+        std::optional<BranchId>* bundleBranch, std::optional<BranchId> expectedBranch);
     struct RevisionRecord branchRevisionLocked(const ProjectId& project,
                                                    std::string_view branch);
     std::optional<BranchId> branchIdLocked(std::string_view name);

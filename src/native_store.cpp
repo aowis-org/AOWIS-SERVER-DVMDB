@@ -3007,7 +3007,21 @@ MergeResult Repository::mergeBranches(const ProjectId& project,
     ScopedFileLock locked(this->lockFd_);
     refreshIndex();
     const RevisionRecord targetHead = branchRevisionLocked(project, target);
-    const RevisionRecord sourceHead = branchRevisionLocked(project, source);
+    require(Err::InvalidInput, !options.sourceRevision || source.empty(),
+            "a merge source is either a branch or a revision");
+    const std::function<RevisionRecord()> resolveSource = [&]() -> RevisionRecord {
+        if (!options.sourceRevision) return branchRevisionLocked(project, source);
+        RevisionResolver resolver(this->directory_, project);
+        const RevisionObjectReader reader = [this](const Hash& digest) -> std::optional<Bytes> {
+            if (!containsIndex(digest)) return std::nullopt;
+            return load(digest);
+        };
+        const std::optional<ResolvedRevision> resolved =
+            resolver.resolve(*options.sourceRevision, reader);
+        require(Err::NotFound, resolved.has_value(), "merge source revision was not found");
+        return resolved->record;
+    };
+    const RevisionRecord sourceHead = resolveSource();
     // A merge can publish an existing source snapshot by fast forward, not
     // just generate a new revision. Both paths need the same semantic gate;
     // validate() additionally checks the final selected candidate.
@@ -5717,6 +5731,33 @@ RevisionBundleImport Repository::importRevisionBundle(const ProjectId& expectedP
     std::lock_guard<std::mutex> guarded(this->mutex_);
     ScopedFileLock locked(this->lockFd_);
     refreshIndex();
+    checkBranch(localBranch);
+    return importRevisionBundleLocked(expectedProject, fd, localBranch, limits, profile,
+                                      validate, nullptr, std::nullopt);
+}
+
+RevisionBundleFetch Repository::fetchRevisionBundle(const ProjectId& expectedProject, int fd,
+        std::optional<BranchId> expectedBranch, BundleLimits limits,
+        const std::function<std::optional<std::string>(const MergeCandidate&)>& validate) {
+    std::lock_guard<std::mutex> guarded(this->mutex_);
+    ScopedFileLock locked(this->lockFd_);
+    refreshIndex();
+    std::optional<BranchId> bundleBranch;
+    const RevisionBundleImport imported = importRevisionBundleLocked(
+        expectedProject, fd, std::string_view(), limits, nullptr, validate, &bundleBranch,
+        expectedBranch);
+    require(Err::Internal, bundleBranch.has_value(), "fetched bundle has no branch identity");
+    return RevisionBundleFetch{imported.status == BundleImportStatus::UpToDate
+                                   ? BundleFetchStatus::UpToDate : BundleFetchStatus::Fetched,
+                               *bundleBranch, imported.head, imported.objectsImported};
+}
+
+RevisionBundleImport Repository::importRevisionBundleLocked(const ProjectId& expectedProject,
+        int fd, std::string_view localBranch, BundleLimits limits, BundleImportProfile* profile,
+        const std::function<std::optional<std::string>(const MergeCandidate&)>& validate,
+        std::optional<BranchId>* bundleBranch, std::optional<BranchId> expectedBranch) {
+    // Fetch mode: no local branch is read, created or moved.
+    const bool detached = localBranch.empty();
     if (profile != nullptr) *profile = BundleImportProfile{};
     const ImportClock::time_point importStart = ImportClock::now();
     BundleImportProfile counters{};
@@ -5741,7 +5782,6 @@ RevisionBundleImport Repository::importRevisionBundle(const ProjectId& expectedP
         profile->localObjectBytes = counters.localObjectBytes;
         profile->totalMs = elapsedImportMs(importStart, ImportClock::now());
     };
-    checkBranch(localBranch);
     sys::Stat source{};
     systemCall(fd >= 0 && sys::fstat(fd, &source) == 0, "stat revision bundle");
     require(Err::InvalidInput, S_ISREG(source.st_mode) && source.st_size >= 0 &&
@@ -5775,6 +5815,9 @@ RevisionBundleImport Repository::importRevisionBundle(const ProjectId& expectedP
             "bundle has invalid UUIDv7 identity");
     require(Err::Conflict, *project == expectedProject,
             "bundle project does not match explicitly expected project UUID");
+    require(Err::Conflict, !expectedBranch || *expectedBranch == *branchId,
+            "bundle branch does not match the expected branch UUID");
+    if (bundleBranch != nullptr) *bundleBranch = *branchId;
     std::optional<BranchId> originBranchId;
     std::optional<RevisionId> forkRevisionId;
     if (hasProvenance) {
@@ -5800,7 +5843,8 @@ RevisionBundleImport Repository::importRevisionBundle(const ProjectId& expectedP
     const std::optional<ProjectId> existingProject = persistedProject(this->directory_);
     require(Err::Conflict, !existingProject || *existingProject == *project,
             "cannot import revisions into a different project identity");
-    const std::vector<StoredBranch> branches = readStoredBranches(this->directory_);
+    const std::vector<StoredBranch> branches =
+        detached ? std::vector<StoredBranch>{} : readStoredBranches(this->directory_);
     const StoredBranch* existing = nullptr;
     for (const StoredBranch& branch : branches) {
         require(Err::Conflict, branch.id != *branchId || branch.name == localBranch,
@@ -5823,9 +5867,10 @@ RevisionBundleImport Repository::importRevisionBundle(const ProjectId& expectedP
         require(Err::InvalidInput, baseHash != Hash{}, "invalid incremental base digest");
         // A delta is valid for exactly one recipient HEAD. Allow a same-tip
         // replay, but never apply a stale or forked delta to another HEAD.
-        require(Err::Conflict, existing && existing->revision &&
+        // A fetch only needs the base revision itself (checked below).
+        require(Err::Conflict, detached || (existing && existing->revision &&
                 ((existing->revision == base && existing->head == baseHash) ||
-                 (existing->revision == incoming && existing->head == tipHash)),
+                 (existing->revision == incoming && existing->head == tipHash))),
                 "incremental recipient HEAD differs from pinned base");
         RevisionResolver resolver(this->directory_, *project);
         const std::optional<ResolvedRevision> pinned = resolver.resolve(*base, local);
@@ -6058,7 +6103,17 @@ RevisionBundleImport Repository::importRevisionBundle(const ProjectId& expectedP
                 "bundle includes unreachable or redundant objects");
     if (profile != nullptr) profile->reachabilityMs = elapsedImportMs(reachStart, ImportClock::now());
     const ImportClock::time_point branchStart = ImportClock::now();
-    if (incremental && existing->revision == incoming) {
+    if (detached) {
+        // Fetch: already held under the same digest means nothing to do.
+        RevisionResolver resolver(this->directory_, *project);
+        const std::optional<ResolvedRevision> held = resolver.resolve(*incoming, local);
+        if (held) {
+            require(Err::Conflict, held->recordHash == tipHash,
+                    "local revision digest conflicts with incoming");
+            finishProfile();
+            return RevisionBundleImport{BundleImportStatus::UpToDate, *incoming, 0};
+        }
+    } else if (incremental && existing->revision == incoming) {
         finishProfile();
         return RevisionBundleImport{BundleImportStatus::UpToDate, *incoming, 0};
     }
@@ -6308,6 +6363,11 @@ RevisionBundleImport Repository::importRevisionBundle(const ProjectId& expectedP
             for (const RevisionParent& parent : revision.parents)
                 if (!published.contains(parent.id)) pending.emplace_back(parent.id, false);
         }
+    }
+    if (detached) {
+        if (profile != nullptr) profile->publicationMs = elapsedImportMs(publishStart, ImportClock::now());
+        finishProfile();
+        return RevisionBundleImport{BundleImportStatus::Created, *incoming, imported};
     }
     publishStoredBranch(this->directory_, StoredBranch{*branchId, std::string(localBranch),
                                                         tipHash, *incoming,

@@ -19,12 +19,13 @@ local storage or change target on disconnection.
 
 ## 2. Fetch and recoverable Publish
 
-Fetch immutable revisions and update remote-tracking observations without
-moving a local personal branch HEAD. Publish must verify complete object
-closure, then update the exact expected remote branch HEAD via CAS. Support
-first provisioning, divergence detection, durable operation ID, retry/status
-lookup and interrupted transport recovery. Never force-overwrite a shared
-branch when expected refs disagree.
+Server side done: Fetch into tracking refs (`remote-fetches`), merge by
+revision, and the Publish compare-and-swap on bundle upload
+(`X-AOWIS-Expected-Branch-Head`); see [repository tracking](repository-tracking.md).
+Remaining: GUI orchestration of Fetch and Publish (first provisioning,
+divergence detection, durable operation ID, retry/status lookup and
+interrupted transport recovery). Never force-overwrite a shared branch when
+expected refs disagree.
 
 ## 3. Explicit reconciliation and merge UI
 

@@ -129,6 +129,57 @@ paths:
                         projectId: {type: string, format: uuid}
                         branchId: {type: string, format: uuid}
                         observedHeadRevisionId: {type: [string, 'null'], format: uuid}
+    post:
+      operationId: recordRemoteTrackingRef
+      description: >-
+        Record an observed remote branch HEAD, compare-and-swap on the
+        previous observation: `expectedObservedHead` missing = never
+        observed, null = observed unborn, UUID = that observation (409 on a
+        mismatch). A non-null `observedHead` must already be held here (404:
+        fetch it first), so every tracking ref can be merged. Used after a
+        Publish and for unborn remote branches; a fetch records its own
+        observation. No branch HEAD is modified.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [remoteRepositoryId, projectId, branchId, observedHead]
+              properties:
+                remoteRepositoryId: {type: string, format: uuid}
+                projectId: {type: string, format: uuid}
+                branchId: {type: string, format: uuid}
+                observedHead: {type: [string, 'null'], format: uuid}
+                expectedObservedHead: {type: [string, 'null'], format: uuid}
+      responses:
+        '200': {description: The recorded observation}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /repository/remotes:
+    post:
+      operationId: registerRemoteRepository
+      description: >-
+        Register a remote repository UUIDv7 with its endpoint (http(s):// or
+        absolute file:///; a connection hint, not authentication). Idempotent;
+        an existing UUID or endpoint is never rebound (409).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [repositoryId, endpoint]
+              properties:
+                repositoryId: {type: string, format: uuid}
+                endpoint: {type: string}
+      responses:
+        '200': {description: The registered remote}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '409': {$ref: '#/components/responses/Conflict'}
   /repository/role:
     post:
       operationId: configureRepositoryRole
@@ -853,6 +904,15 @@ paths:
         The server currently provides no caller authentication.
         Include X-AOWIS-Expected-Repository-Id for repository pinning (409
         repository_mismatch before the body is read).
+        Publish: with X-AOWIS-Expected-Branch-Head (`absent`, `unborn` or a
+        revision UUIDv7) the import applies only while the branch is exactly
+        in that state; otherwise 409 with error code `head_mismatch` and
+        nothing is imported.
+      parameters:
+        - name: X-AOWIS-Expected-Branch-Head
+          in: header
+          required: false
+          schema: {type: string}
       requestBody:
         required: true
         content:
@@ -867,6 +927,41 @@ paths:
         '413': {description: Upload exceeds configured limit}
         '503': {description: Staging quota or repository queue exhausted}
         '507': {description: Scratch storage exhausted}
+  /projects/{projectId}/remote-fetches:
+    parameters:
+      - {$ref: '#/components/parameters/ProjectId'}
+    post:
+      operationId: fetchRemoteRevisionBundle
+      description: |
+        Fetch: verify and store a remote branch's revision bundle (full, or
+        incremental from any revision held here, e.g. the previous tracking
+        HEAD) like an import, but create or move NO local branch. Then the
+        observed remote HEAD is recorded as the tracking ref of
+        (remote repository, project, branch), compare-and-swap on
+        X-AOWIS-Expected-Tracking-Head (`absent` = never observed, `unborn`,
+        or the previously observed revision UUIDv7; 409 tracking_mismatch).
+        The remote must be registered (404 remote_not_registered). Merge the
+        fetched HEAD with hydraulic-merges `sourceRevision`. Chunks of a
+        large branch are fetched in order, each expecting the previous head.
+      parameters:
+        - {name: X-AOWIS-Remote-Repository-Id, in: header, required: true, schema: {type: string, format: uuid}}
+        - {name: X-AOWIS-Remote-Branch-Id, in: header, required: true, schema: {type: string, format: uuid}}
+        - {name: X-AOWIS-Expected-Tracking-Head, in: header, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/vnd.aowis.revision-bundle-v2:
+            schema: {type: string, format: binary}
+      responses:
+        '200':
+          description: >-
+            status fetched or up_to_date, remoteRepositoryId, branchId, head
+            and objectsImported
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {description: Upload exceeds configured limit}
+        '503': {description: Staging quota or repository queue exhausted}
   /projects/{projectId}:
     parameters:
       - {$ref: '#/components/parameters/ProjectId'}
@@ -1447,6 +1542,9 @@ paths:
         branch combines with a text edit on the other, while two different
         placements conflict as `placement`. An annotation field choice uses
         the annotation UUID and the reported field name.
+        The source is a branch (`source`, with `expectedSourceHead`) or a
+        revision held here (`sourceRevision`), typically a fetched remote
+        HEAD; exactly one of `source` and `sourceRevision`.
         With `dryRun: true` the same merge runs as a preview: nothing is
         written or published, the answer is always 200 (status `conflicts`
         is the preview's finding; `head` is null for a merge that would
@@ -1461,16 +1559,23 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [target, source, expectedTargetHead, expectedSourceHead, author]
+              required: [target, expectedTargetHead, author]
               properties:
                 author: {$ref: '#/components/schemas/CommitAuthor'}
                 message:
                   allOf: [{$ref: '#/components/schemas/CommitMessage'}]
                   description: 'Optional; default "Merge <source> into <target>"'
                 target: {type: string}
-                source: {type: string}
+                source: {type: string, description: Source branch; required unless sourceRevision}
+                sourceRevision:
+                  type: string
+                  format: uuid
+                  description: Revision held here (e.g. a fetched remote HEAD) instead of a source branch
                 expectedTargetHead: {type: string, format: uuid}
-                expectedSourceHead: {type: string, format: uuid}
+                expectedSourceHead:
+                  type: string
+                  format: uuid
+                  description: Required with source; with sourceRevision optional and equal to it
                 fieldChoices:
                   type: array
                   maxItems: 128

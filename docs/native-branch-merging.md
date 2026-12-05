@@ -85,6 +85,11 @@ hydraulic validation of its own; the hydraulic-aware API is
 `hydraulic::mergeHydraulicBranches` ([hydraulic merging](native-hydraulic-merging.md)),
 whose validator is the Commit validator described above.
 
+`MergeOptions::sourceRevision` merges a revision held in the repository
+instead of a source branch (empty `source`), typically a remote HEAD brought
+in by a Fetch ([repository tracking](repository-tracking.md#fetch)). HTTP:
+`hydraulic-merges` with `sourceRevision` instead of `source`.
+
 HTTP: `POST /dvmdb/v1/projects/{id}/merges` (generic) and
 `POST /dvmdb/v1/projects/{id}/hydraulic-merges`, both with `target`, `source`,
 `expectedTargetHead` and `expectedSourceHead`. The answer has `status`

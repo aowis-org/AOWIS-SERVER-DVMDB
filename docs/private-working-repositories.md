@@ -38,9 +38,13 @@ source is absent, no unrelated shared source may be used for writable edits.
 
 ## What does not follow from those APIs
 
-A fully integrated **whole-project Clone + Fetch**, automatic tracking
-refresh, **Publish**, and GUI reconcile/merge sequence do not yet exist.
-Bundle transfer alone does not Publish an updated shared branch HEAD.
+The server primitives exist: Fetch stores a remote branch's history without
+moving a local branch and records the tracking ref; a fetched HEAD merges by
+revision (`sourceRevision`); a bundle upload with
+`X-AOWIS-Expected-Branch-Head` is the Publish compare-and-swap
+([repository tracking](repository-tracking.md)). The GUI orchestration
+(Fetch, reconcile/merge dialog, Publish with a durable operation status) is
+not built yet. Bundle transfer alone does not Publish an updated shared branch HEAD.
 First provision of a new branch on another repository must keep its stable
 UUID; an **absent** branch is not a **present unborn** branch. The future
 Publish workflow must be conditional on exact expected remote HEAD, have
