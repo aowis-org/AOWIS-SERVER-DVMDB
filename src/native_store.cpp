@@ -3138,6 +3138,35 @@ MergeResult Repository::mergeBranches(const ProjectId& project,
                     return result;
                 }
             }
+        if (options.dryRun) {
+            // Preview of a fast forward: the result is the source snapshot.
+            if (targetHead.modelIndexed && sourceHead.modelIndexed) {
+                const std::function<std::optional<ModelRecord>(const std::optional<Hash>&)> decodeStored =
+                    [this](const std::optional<Hash>& hash) -> std::optional<ModelRecord> {
+                        if (!hash) return std::nullopt;
+                        const Bytes value = load(*hash);
+                        require(Err::Corruption, !value.empty() && value.front() == 'V',
+                                "invalid model envelope in merge preview");
+                        return decodeModelRecord(Bytes(value.begin() + 1, value.end()));
+                    };
+                std::vector<Difference> changes;
+                diffHashes(targetHead.root, sourceHead.root, changes);
+                require(Err::LimitExceeded, changes.size() <= 100000,
+                        "merge preview exceeds 100000 records");
+                for (const Difference& change : changes) {
+                    MergeRecordDifference difference;
+                    difference.key = change.key;
+                    difference.base = decodeStored(change.before);
+                    difference.target = difference.base;
+                    difference.source = decodeStored(change.after);
+                    difference.result = difference.source;
+                    result.differences.push_back(std::move(difference));
+                }
+            }
+            result.status = MergeStatus::FastForward;
+            result.resultHead = std::nullopt;
+            return result;
+        }
         const std::optional<StoredBranch> stored = findStoredBranch(this->directory_, target);
         require(Err::Internal, stored && stored->revision == result.targetBefore,
                 "target branch disappeared before fast forward");
@@ -3473,6 +3502,40 @@ MergeResult Repository::mergeBranches(const ProjectId& project,
             existing->second.source = change.second.second;
         }
     }
+    // Dry runs: every record that differs between the base and either tip,
+    // or that the merge rewrites (`chosen`, e.g. rebuilt membership), with
+    // the record the merge would publish.
+    const std::function<void(const std::map<Key, std::optional<ModelRecord>>&)> fillPreview =
+        [&](const std::map<Key, std::optional<ModelRecord>>& chosen) {
+            if (!targetHead.modelIndexed) return;
+            std::set<Key> keys;
+            for (const std::pair<const Key, Values>& item : differences) keys.insert(item.first);
+            for (const std::pair<const Key, std::optional<ModelRecord>>& item : chosen)
+                keys.insert(item.first);
+            require(Err::LimitExceeded, keys.size() <= 100000, "merge preview exceeds 100000 records");
+            const std::function<std::optional<ModelRecord>(const std::optional<Hash>&)> decode =
+                [&recordAt, &baseView](const std::optional<Hash>& hash) -> std::optional<ModelRecord> {
+                    if (!hash) return std::nullopt;
+                    return recordAt(baseView, *hash);
+                };
+            for (const Key& key : keys) {
+                MergeRecordDifference difference;
+                difference.key = key;
+                const std::map<Key, Values>::const_iterator found = differences.find(key);
+                if (found != differences.end()) {
+                    difference.base = decode(found->second.base);
+                    difference.target = decode(found->second.target);
+                    difference.source = decode(found->second.source);
+                } else {
+                    difference.base = decode(valueAt(baseView, key));
+                    difference.target = decode(lookup(targetHead.root, key));
+                    difference.source = decode(lookup(sourceHead.root, key));
+                }
+                const std::map<Key, std::optional<ModelRecord>>::const_iterator picked = chosen.find(key);
+                difference.result = picked != chosen.end() ? picked->second : difference.target;
+                result.differences.push_back(std::move(difference));
+            }
+        };
     std::map<Key, std::optional<Hash>> selected;
     // Resolutions are checked without writing any pack objects. The
     // resolver sees authenticated canonical model records at all three
@@ -3595,6 +3658,13 @@ MergeResult Repository::mergeBranches(const ProjectId& project,
     checkSelections();
     if (!result.conflicts.empty()) {
         result.status = MergeStatus::Conflicts;
+        if (options.dryRun) {
+            std::map<Key, std::optional<ModelRecord>> chosen;
+            for (const std::pair<const Key, std::optional<Hash>>& item : selected)
+                chosen.emplace(item.first, item.second ? std::optional<ModelRecord>(
+                    recordAt(baseView, *item.second)) : std::nullopt);
+            fillPreview(chosen);
+        }
         return result;
     }
 
@@ -3683,6 +3753,7 @@ MergeResult Repository::mergeBranches(const ProjectId& project,
                 result.conflicts.push_back(MergeConflict{Key{}, std::nullopt,
                     std::nullopt, std::nullopt, *error});
                 result.status = MergeStatus::Conflicts;
+                if (options.dryRun) fillPreview(selectedRecords);
                 return result;
             }
         }
@@ -3698,6 +3769,7 @@ MergeResult Repository::mergeBranches(const ProjectId& project,
                 result.conflicts.push_back(MergeConflict{Key{}, std::nullopt,
                     std::nullopt, std::nullopt, *error});
                 result.status = MergeStatus::Conflicts;
+                if (options.dryRun) fillPreview(selectedRecords);
                 return result;
             }
         }
@@ -3760,6 +3832,7 @@ MergeResult Repository::mergeBranches(const ProjectId& project,
         }
         if (!result.conflicts.empty()) {
             result.status = MergeStatus::Conflicts;
+            if (options.dryRun) fillPreview(selectedRecords);
             return result;
         }
         if (options.validate) {
@@ -3805,13 +3878,27 @@ MergeResult Repository::mergeBranches(const ProjectId& project,
                 result.conflicts.push_back(MergeConflict{Key{}, std::nullopt,
                     std::nullopt, std::nullopt, *invalid});
                 result.status = MergeStatus::Conflicts;
+                if (options.dryRun) fillPreview(selectedRecords);
                 return result;
             }
+        }
+        if (options.dryRun) {
+            // Everything that could reject the merge has run; stop before
+            // the commit preparation, which already stores index objects.
+            fillPreview(selectedRecords);
+            result.status = MergeStatus::Merged;
+            result.resultHead = std::nullopt;
+            return result;
         }
         modelChanges.reserve(selectedRecords.size());
         for (std::pair<const Key, std::optional<ModelRecord>>& item : selectedRecords) {
             modelChanges.push_back(ModelChange{item.first, std::move(item.second)});
         }
+    }
+    if (options.dryRun) { // raw histories: status only
+        result.status = MergeStatus::Merged;
+        result.resultHead = std::nullopt;
+        return result;
     }
     Hash newRoot{};
     Hash referencesRoot{};

@@ -2273,6 +2273,33 @@ void exerciseUuidv7HistoryHttp() {
     check(hydraulicConflict.status == 409 &&
           hydraulicConflict.json.value("status").toString() == "conflicts",
           "UUIDv7 hydraulic REST merge failed to report conflicts");
+    // A dry run is the same merge as a preview: 200, the finding in the body,
+    // nothing published.
+    QJsonObject previewRequest = hydraulicRequest;
+    previewRequest.insert("dryRun", true);
+    const Response preview = client.call("POST", hydraulicMergePath, previewRequest);
+    // Same answer as the real merge (head = unchanged target HEAD on
+    // conflicts), plus the preview fields.
+    QJsonObject previewCore = preview.json;
+    previewCore.remove("dryRun");
+    previewCore.remove("entities");
+    if (!(preview.status == 200 && preview.json.value("status").toString() == "conflicts" &&
+          preview.json.value("dryRun") == QJsonValue(true) &&
+          preview.json.value("entities").isArray() &&
+          previewCore == hydraulicConflict.json)) {
+        throw std::runtime_error(
+            "UUIDv7 hydraulic REST merge preview did not report its finding: HTTP " +
+            std::to_string(preview.status) + " " +
+            QJsonDocument(preview.json).toJson(QJsonDocument::Compact).toStdString() +
+            " / real merge: " +
+            QJsonDocument(hydraulicConflict.json).toJson(QJsonDocument::Compact).toStdString());
+    }
+    check(client.call("GET", modelPath + "/branches/main/head")
+                .json.value("id").toString() == mainAdvancedId,
+          "UUIDv7 hydraulic REST merge preview moved the target HEAD");
+    previewRequest.insert("dryRun", "yes");
+    check(client.call("POST", hydraulicMergePath, previewRequest).status == 400,
+          "UUIDv7 hydraulic REST merge accepted a non-boolean dryRun");
     const Response invalidHydraulicUuid = client.call("POST", hydraulicMergePath,
         QJsonObject{{"target", "main"}, {"source", "competing"},
                     {"expectedTargetHead", "not-a-uuid"},

@@ -11,13 +11,16 @@
 #include "aowis/dvmdb/model_codec_adapter.h"
 #include "aowis/dvmdb/project_service.h"
 
+#include <QByteArray>
 #include <QList>
 #include <QMap>
 #include <QString>
+#include <QStringList>
 #include <QUuid>
 #include <aowis/model/edit/model_edit_transaction.h>
 
 #include <optional>
+#include <string>
 #include <vector>
 #include <string_view>
 #include <variant>
@@ -224,7 +227,44 @@ struct HydraulicMergeSelections {
     RevisionId expectedSourceHead;
     std::vector<HydraulicFieldChoice> fields;
     std::vector<HydraulicObjectChoice> objects;
+    // Merge preview: the same merge, but nothing is written or published; the
+    // result carries MergeResult::differences (see describeHydraulicMergePreview).
+    bool dryRun = false;
 };
+
+// How one entity changed relative to the merge base.
+enum class HydraulicChangeKind : std::uint8_t { Unchanged, Created, Updated, Deleted };
+
+// One entity of a merge preview: a three-way diff (base, target, source) plus
+// the result the merge would publish. Covers hydraulic entities, network
+// roots (type "NetworkHydraulicDistribution", root settings image) and map
+// annotations ("MapAnnotation"); membership chunks and annotation layers are
+// storage records and not listed.
+struct HydraulicMergePreviewEntity {
+    QUuid entityUuid;
+    QString type;                // MODEL type name
+    HydraulicChangeKind target = HydraulicChangeKind::Unchanged;
+    HydraulicChangeKind source = HydraulicChangeKind::Unchanged;
+    HydraulicChangeKind result = HydraulicChangeKind::Unchanged;
+    // Changed fields of Updated sides, named like merge conflicts and field
+    // choices ("diameter_mm", "metadata.description", "placement", ...).
+    QStringList targetFields;
+    QStringList sourceFields;
+    QStringList resultFields;
+    QStringList conflictingFields;   // from a field conflict of this entity
+    std::string conflict;            // conflict reason; empty = no conflict
+    // Canonical MODEL images; empty = the entity does not exist on that side.
+    QByteArray baseImage;
+    QByteArray targetImage;
+    QByteArray sourceImage;
+    QByteArray resultImage;
+};
+
+// Decodes MergeResult::differences of a dry run into per-entity diffs, in
+// entity UUID order. Entities unchanged on every side (for example a root
+// whose membership but not its settings changed) are omitted. Conflicts
+// without an entity stay in result.conflicts.
+std::vector<HydraulicMergePreviewEntity> describeHydraulicMergePreview(const MergeResult& result);
 // Optional resolver for same-UUID records of another engineering domain
 // (map annotations). It receives the caller's field choices for that UUID.
 // A value means "handled": the result is used and those field choices count

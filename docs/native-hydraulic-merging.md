@@ -137,6 +137,31 @@ unchanged kinds, reference fields included (for example `node_uuid_to`).
 Structural selections are whole-record decisions; they do not merge
 different fields.
 
+## Merge preview (dry run)
+
+`HydraulicMergeSelections::dryRun` (HTTP: `"dryRun": true` on
+`POST /projects/{id}/hydraulic-merges`) runs the complete merge with the
+given choices — field merge, membership rebuild, combination checks,
+whole-network validation — and stops before anything is written: no pack
+object, no index object, no branch move. `MergeOptions::dryRun` is the
+generic engine switch; `MergeResult::differences` then lists base, target,
+source and result records of every key the merge touches, and `resultHead`
+stays empty (also for a fast-forward).
+
+`describeHydraulicMergePreview` turns those records into a per-entity
+three-way diff: the change kind on each side (`Unchanged`, `Created`,
+`Updated`, `Deleted`), the changed field names per side and of the result
+(from MODEL `changedModelFields`, named exactly like conflicts and field
+choices), the conflicting fields and reason of a conflicted entity, and the
+canonical MODEL images. Network roots are compared on their settings image;
+membership chunks, annotation layers and roots whose membership but not
+settings changed are storage records and not listed. A conflicted entity
+without a choice shows the target record as its result.
+
+A preview answers 200 even with conflicts: they are its finding. The real
+merge with the same choices and heads gives the same result, or a stale-head
+error when a branch moved in between.
+
 ## Publication safety and limitations
 
 Before publishing a divergent merge, the callback traverses the proposed

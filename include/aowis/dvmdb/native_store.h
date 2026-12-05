@@ -195,6 +195,10 @@ struct MergeOptions {
     // tips, not of their ancestors. Unset: ancestors that both changed a
     // record leave it conflicted (an explicit choice is then required).
     std::function<void(MergeOptions&)> configureBaseMerge;
+    // Merge preview: compute everything (selections, conflicts, membership
+    // rebuild, reference preflight, validation) and report the result with
+    // MergeResult::differences, but write no objects and publish nothing.
+    bool dryRun = false;
     // Return a nonempty diagnostic on semantic failure. Invoked on divergent
     // candidate merges AND fast-forwards (against the immutable source tip)
     // before any object bytes or branch refs are written. Up-to-date merges
@@ -331,13 +335,29 @@ struct BranchCreationResult {
 
 // UUIDv7 merge result: the target and source branch names retain their own
 // identities; only a successful merge can advance the target HEAD.
+// One record that differs between the merge base and either tip (or that the
+// merge itself rewrites), with the record the merge would publish. Reported
+// by dry runs of model-indexed merges only. Absent = the record does not exist.
+struct MergeRecordDifference {
+    Key key{};
+    std::optional<ModelRecord> base;
+    std::optional<ModelRecord> target;
+    std::optional<ModelRecord> source;
+    // What the merge publishes for this key; the target's record where the
+    // key is still in conflict.
+    std::optional<ModelRecord> result;
+};
+
 struct MergeResult {
     MergeStatus status = MergeStatus::UpToDate;
     std::optional<RevisionId> base;
     std::optional<RevisionId> targetBefore;
     std::optional<RevisionId> sourceHead;
+    // Published HEAD. Dry run: nullopt for FastForward and Merged.
     std::optional<RevisionId> resultHead;
     std::vector<MergeConflict> conflicts;
+    // Dry runs only (MergeOptions::dryRun), in key order.
+    std::vector<MergeRecordDifference> differences;
 };
 
 // Anonymous file in a repository's scratch directory (<repository>/tmp: the

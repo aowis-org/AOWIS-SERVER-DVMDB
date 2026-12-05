@@ -1849,6 +1849,104 @@ void exerciseUuidV7CrissCrossMerges() {
     std::filesystem::remove_all(folder, ignored);
 }
 
+// Merge preview (dryRun): the same merge, nothing written or published, and a
+// per-entity three-way diff with changed field names.
+void exerciseUuidV7MergePreview() {
+    const std::filesystem::path folder = tempDir();
+    const native::ProjectId project = native::ProjectId::generate();
+    NetworkHydraulicDistribution baseline = completeNetwork();
+    baseline.pipe_materials.append(item<HydraulicPipeMaterial>(40));
+    try {
+        native::Repository repository(folder);
+        const native::RevisionId raw = repository.createRootBranch(project, "main", commitMetadata());
+        const native::RevisionId base = hydraulic::saveHydraulicDistributionNetwork(
+            repository, project, "main", baseline, raw, commitMetadata());
+        require(repository.createBranchAtRevision(project, "preview-left", "main", base) == base &&
+                repository.createBranchAtRevision(project, "preview-right", "main", base) == base,
+                "preview branches did not start at the base");
+        HydraulicLinkPipe wider = baseline.links_pipes[0];
+        wider.diameter_mm = 300.0;
+        HydraulicLinkPipe otherMaterial = baseline.links_pipes[0];
+        otherMaterial.material_uuid = uuid(40);
+        const HydraulicCurveGeneric added = item<HydraulicCurveGeneric>(45);
+        const native::RevisionId left = hydraulic::editHydraulicDistributionNetwork(
+            repository, project, "preview-left", baseline.uuid,
+            {{wider.uuid, hydraulic::HydraulicEntity{wider}}}, base, commitMetadata());
+        const native::RevisionId right = hydraulic::editHydraulicDistributionNetwork(
+            repository, project, "preview-right", baseline.uuid,
+            {{otherMaterial.uuid, hydraulic::HydraulicEntity{otherMaterial}},
+             {added.uuid, hydraulic::HydraulicEntity{added}}}, base, commitMetadata());
+        hydraulic::HydraulicMergeSelections selections{left, right, {}, {}};
+        selections.dryRun = true;
+        const std::uint64_t packBefore = repository.packSize();
+        const native::MergeResult preview = hydraulic::mergeHydraulicBranches(
+            repository, project, "preview-left", "preview-right", selections, commitMetadata());
+        require(preview.status == native::MergeStatus::Merged && !preview.resultHead &&
+                repository.head(project, "preview-left") == left &&
+                repository.packSize() == packBefore && !preview.differences.empty(),
+                "a merge preview wrote or published something");
+        const std::vector<hydraulic::HydraulicMergePreviewEntity> entities =
+            hydraulic::describeHydraulicMergePreview(preview);
+        const hydraulic::HydraulicMergePreviewEntity* pipe = nullptr;
+        const hydraulic::HydraulicMergePreviewEntity* curve = nullptr;
+        for (const hydraulic::HydraulicMergePreviewEntity& entity : entities) {
+            // The root manifest changed (membership) but its settings did not:
+            // storage-only changes are not listed.
+            require(entity.entityUuid != baseline.uuid, "a storage-only change was previewed");
+            if (entity.entityUuid == wider.uuid) pipe = &entity;
+            if (entity.entityUuid == added.uuid) curve = &entity;
+        }
+        require(pipe && pipe->type == QStringLiteral("HydraulicLinkPipe") &&
+                pipe->target == hydraulic::HydraulicChangeKind::Updated &&
+                pipe->source == hydraulic::HydraulicChangeKind::Updated &&
+                pipe->result == hydraulic::HydraulicChangeKind::Updated &&
+                pipe->targetFields == QStringList{QStringLiteral("diameter_mm")} &&
+                pipe->sourceFields == QStringList{QStringLiteral("material_uuid")} &&
+                pipe->resultFields.size() == 2 && pipe->conflict.empty() &&
+                !pipe->baseImage.isEmpty() && !pipe->resultImage.isEmpty(),
+                "the preview did not describe the field-merged pipe");
+        require(curve && curve->type == QStringLiteral("HydraulicCurveGeneric") &&
+                curve->target == hydraulic::HydraulicChangeKind::Unchanged &&
+                curve->source == hydraulic::HydraulicChangeKind::Created &&
+                curve->result == hydraulic::HydraulicChangeKind::Created &&
+                curve->baseImage.isEmpty() && !curve->resultImage.isEmpty(),
+                "the preview did not describe the added curve");
+
+        // A conflicting preview names the entity and its conflicting field.
+        require(repository.createBranchAtRevision(project, "preview-rewire", "main", base) == base,
+                "rewire preview branch did not start at the base");
+        HydraulicLinkPipe rewired = baseline.links_pipes[0];
+        rewired.diameter_mm = 150.0;
+        const native::RevisionId rewire = hydraulic::editHydraulicDistributionNetwork(
+            repository, project, "preview-rewire", baseline.uuid,
+            {{rewired.uuid, hydraulic::HydraulicEntity{rewired}}}, base, commitMetadata());
+        hydraulic::HydraulicMergeSelections clash{left, rewire, {}, {}};
+        clash.dryRun = true;
+        const std::uint64_t packBeforeClash = repository.packSize();
+        const native::MergeResult conflicted = hydraulic::mergeHydraulicBranches(
+            repository, project, "preview-left", "preview-rewire", clash, commitMetadata());
+        const std::vector<hydraulic::HydraulicMergePreviewEntity> clashEntities =
+            hydraulic::describeHydraulicMergePreview(conflicted);
+        bool named = false;
+        for (const hydraulic::HydraulicMergePreviewEntity& entity : clashEntities)
+            if (entity.entityUuid == rewired.uuid && !entity.conflict.empty() &&
+                entity.conflictingFields == QStringList{QStringLiteral("diameter_mm")} &&
+                entity.result == hydraulic::HydraulicChangeKind::Updated)
+                named = true;
+        require(conflicted.status == native::MergeStatus::Conflicts && named &&
+                repository.head(project, "preview-left") == left &&
+                repository.packSize() == packBeforeClash,
+                "a conflicting preview did not name the conflicting field");
+        (void)repository.verifyRepository();
+    } catch (...) {
+        std::error_code ignored;
+        std::filesystem::remove_all(folder, ignored);
+        throw;
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(folder, ignored);
+}
+
 // UUIDv7 caller-pinned write qualification.
 // Even an empty edit must validate the caller's pinned branch tip before it
 // decides there is nothing to publish.
@@ -3475,6 +3573,7 @@ int main(int argc, char** argv) {
         exerciseUuidV7SetMembershipMerges();
         exerciseUuidV7CombinationConflicts();
         exerciseUuidV7CrissCrossMerges();
+        exerciseUuidV7MergePreview();
         exerciseUuidV7CallerPinnedWrites();
         exerciseUuidV7ConcurrentSnapshots();
         exerciseUuidV7ChunkBoundaries();

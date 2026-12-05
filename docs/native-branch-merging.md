@@ -22,7 +22,11 @@ The merge engine validates revision ownership and complete two-parent ancestry.
 | Conflict | Unresolved record/field edit collision or invalid repository structure; preserve both branches and all private working copies; hydraulic diagnostics alone are not future merge conflicts |
 
 A successful merge updates only the **target** branch's committed HEAD;
-the source remains unchanged. The merge base comes from actual revision
+the source remains unchanged. With `MergeOptions::dryRun` every outcome is
+computed but nothing is written or published: `resultHead` stays empty and,
+for model-indexed histories, `MergeResult::differences` lists the base,
+target, source and result record of every touched key (see
+native-hydraulic-merging.md, "Merge preview"). The merge base comes from actual revision
 ancestry, not branch creation provenance or UUIDv7 time order.
 
 ### Criss-cross histories: virtual merge base

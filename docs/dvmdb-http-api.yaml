@@ -1447,6 +1447,13 @@ paths:
         branch combines with a text edit on the other, while two different
         placements conflict as `placement`. An annotation field choice uses
         the annotation UUID and the reported field name.
+        With `dryRun: true` the same merge runs as a preview: nothing is
+        written or published, the answer is always 200 (status `conflicts`
+        is the preview's finding; `head` is null for a merge that would
+        succeed and the unchanged target HEAD on conflicts, as for a real
+        merge) and `entities` carries a
+        three-way diff per changed entity (hydraulic entities, network
+        roots, map annotations) with the result the merge would publish.
       requestBody:
         required: true
         content:
@@ -1485,8 +1492,15 @@ paths:
                     properties:
                       entityUuid: {type: string, format: uuid}
                       side: {type: string, enum: [target, source]}
+                dryRun:
+                  type: boolean
+                  default: false
+                  description: Preview only; nothing is written or published
       responses:
-        '200': {description: Merge status, UUIDv7 target HEAD and any conflicts}
+        '200':
+          description: >-
+            Merge status, UUIDv7 target HEAD and any conflicts. A dry run adds
+            `dryRun: true` and `entities` (see HydraulicMergePreviewEntity).
         '400': {$ref: '#/components/responses/BadRequest'}
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
@@ -1616,6 +1630,37 @@ paths:
 
 components:
   schemas:
+    HydraulicMergePreviewEntity:
+      type: object
+      description: >-
+        One entity of a hydraulic merge preview, in entity UUID order.
+        Fields are named like merge conflicts and field choices
+        (diameter_mm, metadata.description, placement,
+        presentation_units.units.<quantity>, ...). Images are canonical
+        MODEL bytes (network roots: the root settings image); null means
+        the entity does not exist on that side.
+      required: [uuid, type, target, source, result, targetFields, sourceFields,
+                 resultFields, conflictingFields, conflict, baseBase64,
+                 targetBase64, sourceBase64, resultBase64]
+      properties:
+        uuid: {type: string, format: uuid}
+        type: {type: string, description: MODEL type name, e.g. HydraulicLinkPipe}
+        target: {$ref: '#/components/schemas/MergeChangeKind'}
+        source: {$ref: '#/components/schemas/MergeChangeKind'}
+        result: {$ref: '#/components/schemas/MergeChangeKind'}
+        targetFields: {type: array, items: {type: string}}
+        sourceFields: {type: array, items: {type: string}}
+        resultFields: {type: array, items: {type: string}}
+        conflictingFields: {type: array, items: {type: string}}
+        conflict: {type: [string, 'null']}
+        baseBase64: {type: [string, 'null'], format: byte}
+        targetBase64: {type: [string, 'null'], format: byte}
+        sourceBase64: {type: [string, 'null'], format: byte}
+        resultBase64: {type: [string, 'null'], format: byte}
+    MergeChangeKind:
+      type: string
+      enum: [unchanged, created, updated, deleted]
+      description: Change relative to the merge base
     CanonicalPayload:
       type: object
       required: [revision, uuid, payloadBase64]

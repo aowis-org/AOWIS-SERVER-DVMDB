@@ -520,6 +520,47 @@ QJsonObject mergeJson(const MergeResult& result) {
 }
 
 
+#ifdef AOWIS_DVMDB_HTTP_WITH_HYDRAULIC
+// Merge preview entities (POST hydraulic-merges with dryRun): a three-way
+// diff per entity plus the merge result; images are canonical MODEL bytes.
+QJsonArray mergePreviewEntitiesJson(const std::vector<hydraulic::HydraulicMergePreviewEntity>& entities) {
+    const std::function<QString(hydraulic::HydraulicChangeKind)> change =
+        [](hydraulic::HydraulicChangeKind kind) {
+            switch (kind) {
+            case hydraulic::HydraulicChangeKind::Created: return QStringLiteral("created");
+            case hydraulic::HydraulicChangeKind::Updated: return QStringLiteral("updated");
+            case hydraulic::HydraulicChangeKind::Deleted: return QStringLiteral("deleted");
+            case hydraulic::HydraulicChangeKind::Unchanged: break;
+            }
+            return QStringLiteral("unchanged");
+        };
+    const std::function<QJsonValue(const QByteArray&)> image = [](const QByteArray& bytes) {
+        return bytes.isEmpty() ? QJsonValue(QJsonValue::Null)
+                               : QJsonValue(QString::fromLatin1(bytes.toBase64()));
+    };
+    QJsonArray array;
+    for (const hydraulic::HydraulicMergePreviewEntity& entity : entities) {
+        array.append(QJsonObject{
+            {"uuid", entity.entityUuid.toString(QUuid::WithoutBraces)},
+            {"type", entity.type},
+            {"target", change(entity.target)},
+            {"source", change(entity.source)},
+            {"result", change(entity.result)},
+            {"targetFields", QJsonArray::fromStringList(entity.targetFields)},
+            {"sourceFields", QJsonArray::fromStringList(entity.sourceFields)},
+            {"resultFields", QJsonArray::fromStringList(entity.resultFields)},
+            {"conflictingFields", QJsonArray::fromStringList(entity.conflictingFields)},
+            {"conflict", entity.conflict.empty() ? QJsonValue(QJsonValue::Null)
+                                                 : QJsonValue(QString::fromStdString(entity.conflict))},
+            {"baseBase64", image(entity.baseImage)},
+            {"targetBase64", image(entity.targetImage)},
+            {"sourceBase64", image(entity.sourceImage)},
+            {"resultBase64", image(entity.resultImage)}});
+    }
+    return array;
+}
+#endif
+
 // A page token is authenticated, not merely encoded: callers cannot forge a
 // snapshot rooted at an arbitrary immutable object. A new server process has
 // a new key, so tokens issued before a restart must be reacquired.
@@ -1862,10 +1903,13 @@ void registerHydraulicRoutes(httplib::Server& server, ProjectService& service) {
             const ProjectId project = requestProject(request);
             const QJsonObject object = parseBody(request, maxJsonMergeBytes);
             requireKeys(object, {"target", "source", "expectedTargetHead", "expectedSourceHead",
-                                 "fieldChoices", "objectChoices", "author", "message"});
+                                 "fieldChoices", "objectChoices", "author", "message", "dryRun"});
             const std::string target = requiredString(object, "target");
             const std::string source = requiredString(object, "source");
             requireInput(target != source, "hydraulic merge requires different branches");
+            requireInput(!object.contains("dryRun") || object.value("dryRun").isBool(),
+                         "dryRun must be a boolean");
+            const bool dryRun = object.value("dryRun").toBool(false);
             const CommitMetadata metadata =
                 parseCommitMetadata(object, "Merge " + source + " into " + target);
             hydraulic::HydraulicMergeSelections selections{
@@ -1897,11 +1941,21 @@ void registerHydraulicRoutes(httplib::Server& server, ProjectService& service) {
                     parseUuid(requiredString(choice, "entityUuid")),
                     mergeSide(choice.value("side"))});
             }
+            selections.dryRun = dryRun;
             MergeResult result;
             service.withRepository(pathParam(request, "id"), [&](Repository& repository) {
                 result = annotations::mergeDistributionAnnotationBranches(
                     repository, project, target, source, selections, metadata);
             });
+            if (dryRun) {
+                // A preview always answers 200: "conflicts" is its finding,
+                // not a failed request. Nothing was written or published.
+                QJsonObject body = mergeJson(result);
+                body.insert("dryRun", true);
+                body.insert("entities", mergePreviewEntitiesJson(
+                    hydraulic::describeHydraulicMergePreview(result)));
+                return Reply{200, body};
+            }
             return Reply{result.status == MergeStatus::Conflicts ? 409 : 200, mergeJson(result)};
         });
     });

@@ -8,6 +8,7 @@
 
 #include <aowis/dvmdb/model_validation.h>
 #include <aowis/dvmdb/model_field_merge.h>
+#include <aowis/model/serialization/model_field_merge.h>
 
 #include <QDataStream>
 #include <QCryptographicHash>
@@ -2690,9 +2691,110 @@ MergeResult mergeHydraulicBranches(Repository& repository, const ProjectId& proj
     validateCommitMetadata(metadata);
     return mergeHydraulicWithChoices(selections.fields, selections.objects,
         [&](const MergeOptions& options) {
+            MergeOptions run = options;
+            run.dryRun = selections.dryRun;
             return repository.mergeBranches(project, target, source, metadata,
-                selections.expectedTargetHead, selections.expectedSourceHead, options);
+                selections.expectedTargetHead, selections.expectedSourceHead, run);
         }, configure, domainResolver);
+}
+
+std::vector<HydraulicMergePreviewEntity> describeHydraulicMergePreview(const MergeResult& result) {
+    // Persisted kind -> (MODEL type name, field-merge kind name).
+    std::map<std::uint16_t, std::pair<QString, QString>> kinds;
+    {
+        static const std::array<const char*, collectionCount> fieldKinds = {
+            "hydraulic.pipe_material", "hydraulic.pattern_time", "hydraulic.curve_tank_volume",
+            "hydraulic.curve_pump_head", "hydraulic.curve_pump_efficiency",
+            "hydraulic.curve_valve_headloss", "hydraulic.curve_valve_characteristic",
+            "hydraulic.curve_generic", "hydraulic.reservoir", "hydraulic.junction",
+            "hydraulic.tank", "hydraulic.demand_point", "hydraulic.pipe",
+            "hydraulic.pump", "hydraulic.valve", "hydraulic.control_simple",
+            "hydraulic.control_rule"
+        };
+        std::size_t index = 0;
+#define PREVIEW_KIND(name, type, kind) \
+        kinds.emplace(static_cast<std::uint16_t>(kind), \
+                      std::make_pair(QStringLiteral(#type), QString::fromLatin1(fieldKinds[index++])));
+        AOWIS_DVMDB_HYDRAULIC_COLLECTIONS(PREVIEW_KIND)
+#undef PREVIEW_KIND
+        kinds.emplace(hydraulicDistributionNetworkKind,
+                      std::make_pair(QStringLiteral("NetworkHydraulicDistribution"),
+                                     QStringLiteral("hydraulic.network_root")));
+        kinds.emplace(annotations::annotationMemberKind,
+                      std::make_pair(QStringLiteral("MapAnnotation"), QStringLiteral("map.annotation")));
+    }
+    std::map<Key, const MergeConflict*> conflicts;
+    for (const MergeConflict& conflict : result.conflicts)
+        if (conflict.key != Key{}) conflicts.emplace(conflict.key, &conflict);
+    // Canonical image of one side: the root settings image for a network
+    // root, the stored canonical payload for everything else.
+    const std::function<QByteArray(const std::optional<ModelRecord>&)> image =
+        [](const std::optional<ModelRecord>& record) -> QByteArray {
+            if (!record) return QByteArray();
+            if (record->kind == hydraulicDistributionNetworkKind) {
+                const Manifest manifest = decodeManifest(qByteArrayFromBytes(record->payload));
+                return aowis::model::hydraulicDistributionRootImage(manifest.metadata);
+            }
+            return qByteArrayFromBytes(record->payload);
+        };
+    std::vector<HydraulicMergePreviewEntity> entities;
+    for (const MergeRecordDifference& difference : result.differences) {
+        const std::optional<ModelRecord>* sides[] = {
+            &difference.result, &difference.target, &difference.source, &difference.base};
+        std::optional<std::uint16_t> kind;
+        for (const std::optional<ModelRecord>* side : sides)
+            if (*side) { kind = (*side)->kind; break; }
+        if (!kind) continue;
+        const std::map<std::uint16_t, std::pair<QString, QString>>::const_iterator known =
+            kinds.find(*kind);
+        if (known == kinds.end()) continue; // chunks, annotation layers: storage records
+        HydraulicMergePreviewEntity entity;
+        entity.entityUuid = uuidFromKey(difference.key);
+        entity.type = known->second.first;
+        const QString& fieldKind = known->second.second;
+        // A side whose record has another kind (never expected) is not diffed.
+        const std::function<QByteArray(const std::optional<ModelRecord>&)> sameKindImage =
+            [&image, &kind](const std::optional<ModelRecord>& record) -> QByteArray {
+                if (!record || record->kind != *kind) return QByteArray();
+                return image(record);
+            };
+        entity.baseImage = sameKindImage(difference.base);
+        entity.targetImage = sameKindImage(difference.target);
+        entity.sourceImage = sameKindImage(difference.source);
+        entity.resultImage = sameKindImage(difference.result);
+        const std::function<HydraulicChangeKind(const QByteArray&, QStringList&)> compare =
+            [&entity, &fieldKind](const QByteArray& after, QStringList& fields) {
+                if (entity.baseImage.isEmpty() && after.isEmpty()) return HydraulicChangeKind::Unchanged;
+                if (entity.baseImage.isEmpty()) return HydraulicChangeKind::Created;
+                if (after.isEmpty()) return HydraulicChangeKind::Deleted;
+                if (after == entity.baseImage) return HydraulicChangeKind::Unchanged;
+                fields = aowis::model::changedModelFields(entity.entityUuid, fieldKind,
+                                                          entity.baseImage, after).value_or(QStringList());
+                return HydraulicChangeKind::Updated;
+            };
+        entity.target = compare(entity.targetImage, entity.targetFields);
+        entity.source = compare(entity.sourceImage, entity.sourceFields);
+        entity.result = compare(entity.resultImage, entity.resultFields);
+        const std::map<Key, const MergeConflict*>::const_iterator conflict =
+            conflicts.find(difference.key);
+        // Storage-only changes (a root whose membership changed but whose
+        // settings did not) are not entity changes.
+        if (entity.target == HydraulicChangeKind::Unchanged &&
+            entity.source == HydraulicChangeKind::Unchanged &&
+            entity.result == HydraulicChangeKind::Unchanged && conflict == conflicts.end())
+            continue;
+        if (conflict != conflicts.end()) {
+            entity.conflict = conflict->second->reason;
+            const std::string prefix = "conflicting model fields: ";
+            if (entity.conflict.rfind(prefix, 0) == 0) {
+                for (const QString& field : QString::fromStdString(entity.conflict.substr(prefix.size()))
+                         .split(QStringLiteral(", "), Qt::SkipEmptyParts))
+                    entity.conflictingFields.append(field);
+            }
+        }
+        entities.push_back(std::move(entity));
+    }
+    return entities;
 }
 
 std::optional<QList<QUuid>> listHydraulicEntityIdsAtRevisionLimited(
