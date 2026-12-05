@@ -463,9 +463,12 @@ public:
     void configureRepositoryRole(RepositoryRole role);
     std::vector<RemoteRepository> remoteRepositories() const;
     // Re-registering the same ID/endpoint is idempotent. Conflicting endpoint
-    // or a remote equal to this repository UUID is rejected.
+    // or a remote equal to this repository UUID is rejected. A registered
+    // remote moves to a new endpoint only with expectedEndpoint equal to its
+    // current one (compare-and-swap; its tracking refs are kept).
     void registerRemoteRepository(std::string_view remoteRepositoryId,
-                                    std::string_view endpoint);
+                                    std::string_view endpoint,
+                                    std::optional<std::string_view> expectedEndpoint = std::nullopt);
     std::vector<RemoteTrackingRef> remoteTrackingRefs() const;
     // expectedObservedHead: nullopt => no tracking record exists;
     // engaged with null inner value => record exists with unborn HEAD;

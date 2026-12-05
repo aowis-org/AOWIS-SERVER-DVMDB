@@ -233,7 +233,7 @@ struct HydraulicMergeSelections {
     // Merge this locally held revision (for example a fetched remote HEAD,
     // see Repository::fetchRevisionBundle) instead of a source branch:
     // the source branch name must be empty and expectedSourceHead equal to it.
-    std::optional<RevisionId> sourceRevision;
+    std::optional<RevisionId> sourceRevision = std::nullopt;
 };
 
 // How one entity changed relative to the merge base.

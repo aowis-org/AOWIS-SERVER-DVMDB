@@ -164,7 +164,9 @@ paths:
       description: >-
         Register a remote repository UUIDv7 with its endpoint (http(s):// or
         absolute file:///; a connection hint, not authentication). Idempotent;
-        an existing UUID or endpoint is never rebound (409).
+        an existing UUID or endpoint is never rebound implicitly (409). A
+        registered remote moves to a new endpoint with `expectedEndpoint`
+        equal to its current endpoint; its tracking refs are kept.
       requestBody:
         required: true
         content:
@@ -176,6 +178,7 @@ paths:
               properties:
                 repositoryId: {type: string, format: uuid}
                 endpoint: {type: string}
+                expectedEndpoint: {type: string, description: Current endpoint when moving a registered remote}
       responses:
         '200': {description: The registered remote}
         '400': {$ref: '#/components/responses/BadRequest'}
@@ -927,6 +930,32 @@ paths:
         '413': {description: Upload exceeds configured limit}
         '503': {description: Staging quota or repository queue exhausted}
         '507': {description: Scratch storage exhausted}
+  /projects/{projectId}/revision-relation:
+    parameters:
+      - {$ref: '#/components/parameters/ProjectId'}
+      - {name: from, in: query, required: true, schema: {type: string, format: uuid}}
+      - {name: to, in: query, required: true, schema: {type: string, format: uuid}}
+    get:
+      operationId: getRevisionRelation
+      description: >-
+        How two revisions held here are related, e.g. a local branch HEAD and
+        a fetched remote HEAD: `equal`, `ancestor` (`from` is an ancestor of
+        `to`, so a branch at `from` can fast-forward to `to`), `descendant`
+        or `diverged`. 404 when a revision is not held here.
+      responses:
+        '200':
+          description: The relation
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [from, to, relation]
+                properties:
+                  from: {type: string, format: uuid}
+                  to: {type: string, format: uuid}
+                  relation: {type: string, enum: [equal, ancestor, descendant, diverged]}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '404': {$ref: '#/components/responses/NotFound'}
   /projects/{projectId}/remote-fetches:
     parameters:
       - {$ref: '#/components/parameters/ProjectId'}

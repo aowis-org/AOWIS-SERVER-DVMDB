@@ -2264,7 +2264,8 @@ std::vector<RemoteRepository> ProjectService::remoteRepositories() const {
 }
 
 void ProjectService::registerRemoteRepository(std::string_view remoteRepositoryId,
-                                                 std::string_view endpoint) {
+                                                 std::string_view endpoint,
+                                                 std::optional<std::string_view> expectedEndpoint) {
     std::lock_guard<std::mutex> guard(this->mutex_);
     ensureHealthy();
     if (!UuidV7::parse(remoteRepositoryId).has_value() ||
@@ -2276,13 +2277,21 @@ void ProjectService::registerRemoteRepository(std::string_view remoteRepositoryI
         this->remotes_.find(id);
     if (existing != this->remotes_.end()) {
         if (existing->second.endpoint == url) return;
-        throw ProjectError(ProjectErrorKind::Conflict,
-                           "remote repository UUID already registered at another endpoint");
+        if (!expectedEndpoint || *expectedEndpoint != existing->second.endpoint)
+            throw ProjectError(ProjectErrorKind::Conflict,
+                               "remote repository UUID already registered at another endpoint");
+    } else if (expectedEndpoint) {
+        throw ProjectError(ProjectErrorKind::Conflict, "remote repository is not registered");
     }
     for (const std::pair<const std::string, RemoteRepository>& entry : this->remotes_) {
-        if (entry.second.endpoint == url)
+        if (entry.second.endpoint == url && entry.first != id)
             throw ProjectError(ProjectErrorKind::Conflict,
                                "remote endpoint already registered under another UUID");
+    }
+    if (existing != this->remotes_.end()) {
+        this->remotes_.insert_or_assign(id, RemoteRepository{id, url});
+        persistTrackingMetadata();
+        return;
     }
     if (this->remotes_.size() >= 64)
         throw ProjectError(ProjectErrorKind::InvalidInput, "remote registry limit exceeded");

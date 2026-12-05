@@ -635,6 +635,34 @@ void exerciseBundleApi(Client& client, aowis::dvmdb::ProjectService& service,
     check(receiver.call("POST", trackingPath, sameRecord).status == 200,
           "repeated tracking observation failed");
 
+    // Relation of the local HEAD and the fetched remote HEAD.
+    const QString relationPath = QStringLiteral("/dvmdb/v1/projects/") + sourceId + "/revision-relation";
+    const std::function<QString(const QString&, const QString&)> relation =
+        [&receiver, &relationPath](const QString& from, const QString& to) {
+            return receiver.call("GET", relationPath + "?from=" + from + "&to=" + to)
+                .json.value("relation").toString();
+        };
+    check(relation(divergentHead, remoteHead) == QStringLiteral("diverged") &&
+          relation(firstHead, divergentHead) == QStringLiteral("ancestor") &&
+          relation(divergentHead, firstHead) == QStringLiteral("descendant") &&
+          relation(remoteHead, remoteHead) == QStringLiteral("equal"),
+          "revision relation is wrong");
+    check(receiver.call("GET", relationPath + "?from=" + divergentHead + "&to=" +
+              QString::fromStdString(native::RevisionId::generate().toString())).status == 404,
+          "revision relation accepted a revision that is not held");
+
+    // A registered remote moves to a new endpoint only when the caller names
+    // the current one; its tracking ref stays.
+    const QJsonObject moved{{"repositoryId", remoteId}, {"endpoint", QStringLiteral("http://moved.invalid")},
+                            {"expectedEndpoint", QStringLiteral("http://elsewhere.invalid")}};
+    check(receiver.call("POST", remotesPath, moved).status == 409,
+          "remote endpoint moved without the current endpoint");
+    QJsonObject movedRight = moved;
+    movedRight.insert("expectedEndpoint", registration.value("endpoint"));
+    check(receiver.call("POST", remotesPath, movedRight).status == 200 &&
+          receiver.call("GET", "/dvmdb/v1/repository/tracking").json.value("tracking").toArray().size() == 1,
+          "remote endpoint move failed or dropped the tracking ref");
+
     // Publish precondition: the import applies only at the expected HEAD.
     const BinaryResponse wrongHead = receiver.postRaw(to + "/bundle", bundle.body,
         httplib::Headers{{"X-AOWIS-Expected-Branch-Head", "unborn"}});

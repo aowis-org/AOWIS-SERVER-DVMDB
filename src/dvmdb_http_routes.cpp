@@ -82,6 +82,7 @@ const char* const routeRevisionBundle = "/dvmdb/v1/projects/:id/branches/:branch
 const char* const routeRemoteFetches = "/dvmdb/v1/projects/:id/remote-fetches";
 const char* const routeRepositoryRemotes = "/dvmdb/v1/repository/remotes";
 const char* const routeRepositoryTracking = "/dvmdb/v1/repository/tracking";
+const char* const routeRevisionRelation = "/dvmdb/v1/projects/:id/revision-relation";
 const char* const revisionBundleMime = "application/vnd.aowis.revision-bundle-v2";
 const char* const routeNetworks = "/dvmdb/v1/projects/:id/branches/:branch/networks";
 const char* const routeEdits = "/dvmdb/v1/projects/:id/branches/:branch/networks/:network/edits";
@@ -2410,11 +2411,16 @@ void registerRoutes(httplib::Server& server, ProjectService& service,
                                                    httplib::Response& response) {
         guarded(response, [&]() {
             const QJsonObject body = parseBody(request, maxJsonSmallBytes);
-            requireKeys(body, {"repositoryId", "endpoint"});
+            requireKeys(body, {"repositoryId", "endpoint", "expectedEndpoint"});
             const std::string remote = requiredString(body, QStringLiteral("repositoryId"));
             const std::string endpoint = requiredString(body, QStringLiteral("endpoint"));
             requireInput(UuidV7::parse(remote).has_value(), "repositoryId must be a UUIDv7");
-            service.registerRemoteRepository(remote, endpoint);
+            // Moving a registered remote to a new endpoint names the old one.
+            const std::optional<std::string> expectedEndpoint = body.contains("expectedEndpoint")
+                ? std::optional<std::string>(requiredString(body, QStringLiteral("expectedEndpoint")))
+                : std::nullopt;
+            service.registerRemoteRepository(remote, endpoint,
+                expectedEndpoint ? std::optional<std::string_view>(*expectedEndpoint) : std::nullopt);
             return Reply{200, QJsonObject{{"repositoryId", QString::fromStdString(remote)},
                                           {"endpoint", QString::fromStdString(endpoint)}}};
         });
@@ -3923,6 +3929,39 @@ void registerRoutes(httplib::Server& server, ProjectService& service,
             const std::optional<RevisionId> head = service.optionalHead(project, branch);
             return Reply{200, QJsonObject{{"id", head ? QJsonValue(revisionIdString(*head))
                                                       : QJsonValue(QJsonValue::Null)}}};
+        });
+    });
+    // How two revisions of a project are related, e.g. a local branch HEAD
+    // and a fetched remote HEAD: equal, ancestor (`from` is an ancestor of
+    // `to`: `to` can fast-forward over it), descendant, or diverged. 404 for
+    // a revision that is not held here.
+    server.Get(routeRevisionRelation, [&service](const httplib::Request& request,
+                                                 httplib::Response& response) {
+        guarded(response, [&]() {
+            for (const httplib::Params::value_type& item : request.params)
+                requireInput(item.first == "from" || item.first == "to",
+                             "unknown revision-relation query parameter");
+            const std::string projectId = pathParam(request, "id");
+            const std::optional<ProjectId> project = ProjectId::parse(projectId);
+            requireInput(project.has_value(), "project must be UUIDv7");
+            const std::optional<std::string> fromText = queryValue(request, "from");
+            const std::optional<std::string> toText = queryValue(request, "to");
+            requireInput(fromText && toText, "revision-relation needs from and to");
+            const RevisionId from = parseRevisionId(*fromText);
+            const RevisionId to = parseRevisionId(*toText);
+            QString relation;
+            service.withRepository(projectId, [&](Repository& repository) {
+                if (!repository.readRevision(*project, from) || !repository.readRevision(*project, to))
+                    throw ProjectError(ProjectErrorKind::NotFound, "revision is not held here");
+                if (from == to) relation = QStringLiteral("equal");
+                else if (repository.revisionReachableFrom(*project, to, from))
+                    relation = QStringLiteral("ancestor");
+                else if (repository.revisionReachableFrom(*project, from, to))
+                    relation = QStringLiteral("descendant");
+                else relation = QStringLiteral("diverged");
+            });
+            return Reply{200, QJsonObject{{"from", revisionIdString(from)},
+                                          {"to", revisionIdString(to)}, {"relation", relation}}};
         });
     });
     // HIST-02: read-only branch timeline. A Commit is a checkpoint; original

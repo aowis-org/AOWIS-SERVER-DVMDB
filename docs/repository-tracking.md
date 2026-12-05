@@ -57,7 +57,9 @@ and `tracking` (with JSON `null` for observed unborn HEADs). Native:
 `remoteTrackingRefs`.
 
 * `POST /dvmdb/v1/repository/remotes` `{repositoryId, endpoint}` registers a
-  remote (idempotent; 409 on a rebind).
+  remote (idempotent; 409 on an implicit rebind). With `expectedEndpoint`
+  equal to the current endpoint a registered remote moves to a new endpoint
+  (a server that changed its address); its tracking refs are kept.
 * `POST /dvmdb/v1/repository/tracking` records an observation:
   `observedHead` (null = unborn) and `expectedObservedHead` (key missing =
   never observed, null = observed unborn, UUID = that observation). A
@@ -76,6 +78,11 @@ branch, and then records the bundle HEAD as the tracking ref
 from the local one is thus held side by side. An incremental bundle may use
 any revision held here as its base, typically the previous tracking HEAD.
 Native: `Repository::fetchRevisionBundle`.
+
+`GET /dvmdb/v1/projects/{id}/revision-relation?from=&to=` tells how two held
+revisions relate (`equal`, `ancestor`, `descendant`, `diverged`), for example
+the local branch HEAD and the fetched remote HEAD: `ancestor` means the local
+branch can fast-forward, `descendant` that it has commits to Publish.
 
 The fetched HEAD is merged into the local branch with `POST
 .../hydraulic-merges` and `sourceRevision` instead of `source` (native:
