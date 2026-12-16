@@ -65,6 +65,64 @@ def run_server(server: Path, cwd: Path, environment: dict[str, str],
                 f"{output.decode(errors='replace')} {errors.decode(errors='replace')}")
 
 
+def test_exclusive_listener(server: Path, cwd: Path, environment: dict[str, str],
+                            base: Path) -> None:
+    port = unused_local_port()
+    command = [str(server), "--bind", "127.0.0.1", "--port", str(port),
+               "--worker-threads", "1", "--data-root"]
+    first = subprocess.Popen(command + [str(base / "listener-first")],
+                             cwd=cwd, env=environment,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    second = None
+
+    def repository_id() -> str:
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=0.3)
+        try:
+            connection.request("GET", "/dvmdb/v1/repository/tracking")
+            response = connection.getresponse()
+            require(response.status == 200, "repository endpoint failed")
+            return json.loads(response.read())["repositoryId"]
+        finally:
+            connection.close()
+
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            require(first.poll() is None, "first listener exited during startup")
+            try:
+                expected_id = repository_id()
+                break
+            except OSError:
+                time.sleep(0.05)
+        else:
+            raise AssertionError("first listener did not become ready")
+        require(bool(expected_id), "first repository ID is empty")
+        # Different data roots avoid triggering the storage lock instead of
+        # testing the TCP listener conflict.
+        second = subprocess.Popen(command + [str(base / "listener-second")],
+                                  cwd=cwd, env=environment,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            output, errors = second.communicate(timeout=10)
+        except subprocess.TimeoutExpired as error:
+            raise AssertionError("second repository accepted the same endpoint") from error
+        require(second.returncode == 1 and b"Unable to bind HTTP listener" in errors,
+                f"second listener did not reject the occupied port: {output!r} {errors!r}")
+        require(first.poll() is None, "first listener unexpectedly exited")
+        for _ in range(10):
+            require(repository_id() == expected_id, "repository identity changed")
+    finally:
+        for process in (second, first):
+            if process is not None:
+                if process.poll() is None:
+                    process.terminate()
+                try:
+                    process.communicate(timeout=6)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate(timeout=3)
+
+
 def run_test(server: Path) -> None:
     require(server.is_file() and os.access(server, os.X_OK), "missing server executable")
     with tempfile.TemporaryDirectory(prefix="aowis-dvmdb-default-root-") as directory:
@@ -78,6 +136,8 @@ def run_test(server: Path) -> None:
         environment.pop("QT_STANDARDPATHS_TEST_MODE", None)
         environment.pop("XDG_CONFIG_HOME", None)
         default_root = xdg / "aowis-dvmdb"
+
+        test_exclusive_listener(server, cwd, environment, base)
 
         # No INI and no CLI option: Qt's user-data directory, never cwd.
         run_server(server, cwd, environment, default_root)
@@ -129,7 +189,7 @@ def run_test(server: Path) -> None:
         require(marker.read_text(encoding="utf-8") == "persisted-test-data",
                 "legacy data changed after explicit root tests")
 
-    print("DVMDB HTTP startup, automatic legacy root, INI and CLI overrides passed")
+    print("DVMDB exclusive HTTP listener, startup, automatic legacy root, INI and CLI overrides passed")
 
 
 if __name__ == "__main__":

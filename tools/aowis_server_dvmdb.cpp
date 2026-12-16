@@ -247,6 +247,12 @@ int main(int argc, char** argv) {
             static_cast<std::uint64_t>(internalScratch) * 1024ULL * 1024ULL);
         aowis::dvmdb::ProjectService service(rootValue.toStdString(), pendingLimit);
         httplib::Server server;
+        // cpp-httplib defaults to SO_REUSEPORT on Linux. Independent DVMDB
+        // repositories must never share a listening endpoint: the kernel would
+        // distribute requests between them. Allow restart after TIME_WAIT only.
+        server.set_socket_options([](socket_t socket) {
+            httplib::set_socket_opt(socket, SOL_SOCKET, SO_REUSEADDR, 1);
+        });
         // Fixed pool; at most 16 waiting connections per worker are queued,
         // further connections are closed instead of piling up.
         server.new_task_queue = [workerCount]() {
