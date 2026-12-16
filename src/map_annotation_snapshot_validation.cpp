@@ -57,6 +57,12 @@ AnchorTypes allowedAnchors(const NetworkHydraulicDistribution& network) {
         insertAnchor(anchors, item.uuid, QStringLiteral("HydraulicNodeTank"));
     for (const HydraulicDemandPoint& item : network.demand_points)
         insertAnchor(anchors, item.uuid, QStringLiteral("HydraulicDemandPoint"));
+    for (const HydraulicLinkPipe& item : network.links_pipes)
+        insertAnchor(anchors, item.uuid, QStringLiteral("HydraulicLinkPipe"));
+    for (const HydraulicLinkPump& item : network.links_pumps)
+        insertAnchor(anchors, item.uuid, QStringLiteral("HydraulicLinkPump"));
+    for (const HydraulicLinkValve& item : network.links_valves)
+        insertAnchor(anchors, item.uuid, QStringLiteral("HydraulicLinkValve"));
     return anchors;
 }
 
@@ -200,6 +206,9 @@ std::uint16_t anchorRecordKind(const QString& entityType) {
         {"HydraulicNodeReservoir", hydraulic::HydraulicEntityType::Reservoir},
         {"HydraulicNodeTank", hydraulic::HydraulicEntityType::Tank},
         {"HydraulicDemandPoint", hydraulic::HydraulicEntityType::DemandPoint},
+        {"HydraulicLinkPipe", hydraulic::HydraulicEntityType::Pipe},
+        {"HydraulicLinkPump", hydraulic::HydraulicEntityType::Pump},
+        {"HydraulicLinkValve", hydraulic::HydraulicEntityType::Valve},
     };
     for (const AnchorKind& entry : anchorKinds) {
         if (entityType == QString::fromLatin1(entry.entityType))

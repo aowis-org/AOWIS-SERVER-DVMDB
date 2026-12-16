@@ -485,6 +485,111 @@ bool hydraulicAgree(const Records& before, const Records& after, const char* mes
     return completeValid;
 }
 
+// New MODEL link anchors must be accepted by both Save's indexed validator
+// and the complete Commit/merge validator, without weakening ownership.
+void testLinkAnchors() {
+    HydraulicScene scene = hydraulicScene();
+    HydraulicLinkPump pump;
+    pump.uuid = uuid(332);
+    pump.id = QStringLiteral("Pump");
+    pump.node_uuid_from = uuid(320);
+    pump.node_uuid_to = uuid(322);
+    pump.constant_power_kw = 2.0;
+    scene.a.links_pumps = {pump};
+    HydraulicLinkValve valve;
+    valve.uuid = uuid(333);
+    valve.id = QStringLiteral("Valve");
+    valve.node_uuid_from = uuid(322);
+    valve.node_uuid_to = uuid(323);
+    valve.diameter_mm = 100.0;
+    scene.a.links_valves = {valve};
+    HydraulicNodeJunction other = scene.b.nodes_junctions.first();
+    other.uuid = uuid(421);
+    other.id = QStringLiteral("JB2");
+    scene.b.nodes_junctions.append(other);
+    HydraulicLinkPipe foreign;
+    foreign.uuid = uuid(430);
+    foreign.id = QStringLiteral("Foreign pipe");
+    foreign.node_uuid_from = uuid(420);
+    foreign.node_uuid_to = uuid(421);
+    scene.b.links_pipes = {foreign};
+    const Records before = hydraulicRecords(scene);
+    valid(before, "link annotation fixture must be valid");
+
+    auto linkNote = [](std::uint32_t ordinal, std::uint32_t target, const char* type) {
+        MapAnnotation value = anchored(ordinal, target, QString::fromLatin1(type));
+        value.anchor->link_fraction = 0.25;
+        value.anchor->offset_east_m = 2.0;
+        value.anchor->offset_north_m = -4.0;
+        value.style.show_on_map = false;
+        return value;
+    };
+    const MapAnnotation pipeNote = linkNote(10, 331, "HydraulicLinkPipe");
+    const MapAnnotation pumpNote = linkNote(11, 332, "HydraulicLinkPump");
+    const MapAnnotation valveNote = linkNote(12, 333, "HydraulicLinkValve");
+    auto edit = [](const std::optional<MapAnnotation>& old,
+                   const std::optional<MapAnnotation>& next) {
+        auto value = annotationEdit(old, next);
+        value.ownerLayerId = uuid(301);
+        return value;
+    };
+    auto edited = [](const Records& base,
+                     const std::vector<aowis::model::ModelEntityEdit>& edits) {
+        Records after = base;
+        for (const db::ModelChange& change : ann::materializeDraftAnnotationEdits(
+                 engineeringView(base).get, uuid(301), edits)) {
+            if (change.record) after[change.key] = *change.record;
+            else after.erase(change.key);
+        }
+        return after;
+    };
+    const Records attached = edited(before, {edit(std::nullopt, pipeNote),
+        edit(std::nullopt, pumpNote), edit(std::nullopt, valveNote)});
+    agree(before, attached, true, false, "materialized pipe, pump and valve anchors");
+    const auto loaded = ann::loadAnnotationLayer(engineeringView(attached).get, uuid(301));
+    require(loaded && loaded->annotations.size() == 3, "link notes did not persist");
+    for (const MapAnnotation& note : loaded->annotations) {
+        require(note.anchor && note.anchor->link_fraction == 0.25 &&
+                note.anchor->offset_east_m == 2.0 && note.anchor->offset_north_m == -4.0 &&
+                !note.style.show_on_map, "extended annotation data did not round-trip");
+        require(attached.at(key(note.uuid)).references ==
+                std::vector<db::Key>{key(note.anchor->entity_uuid)},
+                "link annotation reference must exactly match its target");
+    }
+    MapAnnotation moved = pipeNote;
+    moved.anchor->link_fraction = 0.75;
+    moved.position_wgs84.longitude_deg = 14.5;
+    moved.style.show_on_map = true;
+    const Records updated = edited(attached, {edit(pipeNote, moved)});
+    agree(attached, updated, true, false, "link position and visibility edit");
+    require(difference(attached, updated).size() == 1,
+            "link position edit must only rewrite the annotation member");
+    const Records restored = edited(updated, {edit(moved, pipeNote)});
+    require(difference(attached, restored).empty(), "inverse edit must restore exact native bytes");
+
+    MapAnnotation wrongType = pipeNote;
+    wrongType.anchor->entity_type = QStringLiteral("HydraulicLinkPump");
+    agree(attached, edited(attached, {edit(pipeNote, wrongType)}), false, false,
+          "link anchor wrong native kind");
+    MapAnnotation wrongNetwork = pipeNote;
+    wrongNetwork.anchor->entity_uuid = foreign.uuid;
+    agree(attached, edited(attached, {edit(pipeNote, wrongNetwork)}), false, false,
+          "link anchor in another network");
+
+    // Delete a pipe that has no hydraulic dependants; its annotation is the
+    // only remaining dependency. Detachment must occur in the same delta.
+    const auto removePipe = [](const Records& base) {
+        return membership(base, 300, key(uuid(331)), std::nullopt,
+                          hydraulic::pipeKind,
+                          static_cast<std::uint16_t>(hydraulic::HydraulicEntityType::Pipe));
+    };
+    agree(attached, removePipe(attached), false, false, "deleting attached pipe without detach");
+    MapAnnotation detached = pipeNote;
+    detached.anchor.reset();
+    const Records detachedAndDeleted = removePipe(edited(attached, {edit(pipeNote, detached)}));
+    agree(attached, detachedAndDeleted, true, false, "atomic pipe deletion with annotation detach");
+}
+
 void testHydraulicDeltaMatchesComplete() {
     const HydraulicScene scene = hydraulicScene();
     const Records before = hydraulicRecords(scene);
@@ -821,6 +926,7 @@ int main(int argc, char** argv) {
         testCrossLayerReferences();
         testTypedAnchors();
         testDeltaMatchesCompleteValidation();
+        testLinkAnchors();
         testHydraulicDeltaMatchesComplete();
         testRandomHydraulicDeltaAgreement();
         testUnreadableCandidateIsNotInvalid();

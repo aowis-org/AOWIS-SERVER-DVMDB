@@ -125,7 +125,11 @@ data in either format.
    Reject unowned, duplicate, cross-layer and wrong-kind members.
 4. The owner must be a **same-project, same-revision network root** of the
    declared domain. Anchors require correct typed target records that belong
-   to the owning network and are supported point-position entity types.
+   to the owning network and are supported point-position or link entity types
+   (junctions, reservoirs, tanks, demand points, pipes, pumps and valves).
+   MODEL validates the canonical link fraction and visibility values. The native
+   annotation reference remains exactly the target UUID; full and incremental
+   validation both check the link kind and network ownership.
    Drainage with null network owner cannot contain attached annotations.
 5. Recompute and verify the exact reverse-reference index, member counts,
    ordered membership, UUID identity/kind, payload digest, chunk ownership,
