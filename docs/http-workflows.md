@@ -126,7 +126,7 @@ recovery, and [roadmap](roadmap.md) for unfinished work.
 
 `GET /dvmdb/v1/repository` and `GET /dvmdb/v1/repository/tracking`
 return `modelCodecFingerprint`: a lowercase SHA-256 digest of the checked-out
-AOWIS-SERVER-MODEL source/header files and codec schema inputs when the server
+AOWIS-MODEL source/header files and codec schema inputs when the server
 was built. It is **not** a Git revision: uncommitted source edits change it.
 GUI clients must compare this fingerprint with their own build before loading
 MODEL networks or submitting private working-copy changes. Missing or different

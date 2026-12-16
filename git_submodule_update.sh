@@ -22,7 +22,7 @@ case "${1:-}" in
     *) usage >&2; exit 2 ;;
 esac
 
-model_path="external/AOWIS-SERVER-MODEL"
+model_path="external/AOWIS-MODEL"
 if [[ "$(git ls-files --stage -- "$model_path")" != '160000 '* ]]; then
     printf 'Model submodule is not registered. Run ./git_submodule_init.sh first.\n' >&2
     exit 1

@@ -9,7 +9,7 @@ it is in [hydraulic persistence](native-hydraulic-distribution-network.md).
 
 | Concern | Owner |
 |---|---|
-| Model types, canonical codec `aowis::model::ModelCodec<T>`, validation, field merge, value rules, MODEL edit transactions | [AOWIS-SERVER-MODEL](../external/AOWIS-SERVER-MODEL/docs/model-serialization.md) (submodule) |
+| Model types, canonical codec `aowis::model::ModelCodec<T>`, validation, field merge, value rules, MODEL edit transactions | [AOWIS-MODEL](../external/AOWIS-MODEL/docs/model-serialization.md) (submodule) |
 | `ModelRecord` envelope, reverse-reference index, immutable storage, revisions, drafts, HTTP transport | DVMDB |
 | Bridge from typed hydraulic distribution networks to records (`aowis/dvmdb/hydraulic_distribution_network_persistence.h`) | DVMDB, using MODEL's codec |
 

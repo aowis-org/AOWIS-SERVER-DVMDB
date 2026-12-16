@@ -145,7 +145,7 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/model_codec_fingerprint_tests.py"
             --cmake "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ModelCodecFingerprint.cmake"
-            --model "${CMAKE_CURRENT_SOURCE_DIR}/external/AOWIS-SERVER-MODEL")
+            --model "${CMAKE_CURRENT_SOURCE_DIR}/external/AOWIS-MODEL")
     set_tests_properties(aowis-dvmdb-model-fingerprint-tests PROPERTIES LABELS "aowis;qualification")
     # Prevent later source snapshots from silently dropping the annotation
     # HTTP implementation while keeping the standalone record tests green.
@@ -539,7 +539,7 @@ if(BUILD_TESTING)
     add_custom_target(aowis-dvmdb-tests DEPENDS aowis-dvmdb-engineering-publication-guard-tests aowis-dvmdb-local-commit-tests aowis-dvmdb-working-copy-tests aowis-dvmdb-canonical-project-service-tests aowis-dvmdb-revision-bundle-large-tests aowis-dvmdb-revision-bundle-tests aowis-dvmdb-revision-graph-tests aowis-dvmdb-merge-tests aowis-dvmdb-project-model-tests aowis-dvmdb-packed-revision-tests aowis-dvmdb-revision-resolver-tests aowis-dvmdb-revision-record-tests aowis-dvmdb-branch-id-tests aowis-dvmdb-object-id-tests aowis-dvmdb-vm-powercut-worker aowis-dvmdb-sigkill-restart-tests aowis-dvmdb-physical-enospc-tests aowis-dvmdb-offline-backup-tests aowis-dvmdb-transfer-staging-budget-tests aowis-dvmdb-index-scaling-benchmark aowis-dvmdb-pack-operational-stress-tests aowis-dvmdb-bundle-import-profile-tests aowis-dvmdb-replication-scaling-benchmark aowis-dvmdb-bundle-revision-marks-tests aowis-dvmdb-bundle-disk-index-tests aowis-dvmdb-merge-ancestry-tests aowis-dvmdb-bundle-limit-tests aowis-dvmdb-project-service-tests aowis-dvmdb-engineering-delta-scope-tests aowis-dvmdb-project-concurrency-tests aowis-dvmdb-recovery-tests aowis-dvmdb-scratch-tests aowis-dvmdb-error-kind-tests aowis-dvmdb-repository-verify-tests aowis-dvmdb-model-import-integrity-tests aowis-dvmdb-merkle-integrity-tests aowis-dvmdb-store-tests aowis-dvmdb-diff-scope-tests aowis-dvmdb-incremental-sync-tests aowis-dvmdb-sync-tests aowis-dvmdb-sync-cli-tests aowis-dvmdb-access-tests)
 endif()
 
-# Canonical AOWIS model serialization lives in AOWIS-SERVER-MODEL.
+# Canonical AOWIS model serialization lives in AOWIS-MODEL.
 # This optional layer contains only DVMDB storage adapters and benchmarks.
 # The standalone byte/object store can still build without Qt.
 option(AOWIS_DVMDB_WITH_MODEL_CODEC "Build native model serialization and hydraulic persistence" ON)
@@ -547,7 +547,7 @@ if(AOWIS_DVMDB_WITH_MODEL_CODEC)
     find_package(Qt6 REQUIRED COMPONENTS Core)
     if(Qt6Core_FOUND)
         set(AOWIS_DVMDB_MODEL_SOURCE_DIR
-            "${CMAKE_CURRENT_SOURCE_DIR}/external/AOWIS-SERVER-MODEL"
+            "${CMAKE_CURRENT_SOURCE_DIR}/external/AOWIS-MODEL"
             CACHE PATH "Pinned AOWIS model submodule")
         if(NOT EXISTS "${AOWIS_DVMDB_MODEL_SOURCE_DIR}/CMakeLists.txt")
             message(FATAL_ERROR "Missing Model submodule. Run ./git_submodule_init.sh")
@@ -559,8 +559,8 @@ if(AOWIS_DVMDB_WITH_MODEL_CODEC)
         if(NOT EXISTS "${AOWIS_DVMDB_MODEL_SOURCE_DIR}/include/aowis/model/hydraulic/network_hydraulic_distribution.h"
            OR NOT EXISTS "${AOWIS_DVMDB_MODEL_SOURCE_DIR}/include/aowis/model/edit/hydraulic_distribution_root_edit.h")
             message(FATAL_ERROR
-                "DVMDB requires the renamed AOWIS-SERVER-MODEL (NetworkHydraulicDistribution). "
-                "Update external/AOWIS-SERVER-MODEL to its current committed version before building.")
+                "DVMDB requires the renamed AOWIS-MODEL (NetworkHydraulicDistribution). "
+                "Update external/AOWIS-MODEL to its current committed version before building.")
         endif()
         file(STRINGS
             "${AOWIS_DVMDB_MODEL_SOURCE_DIR}/include/aowis/model/edit/hydraulic_distribution_root_edit.h"
@@ -578,7 +578,7 @@ if(AOWIS_DVMDB_WITH_MODEL_CODEC)
            OR NOT EXISTS "${AOWIS_DVMDB_MODEL_SOURCE_DIR}/include/aowis/model/serialization/model_codec.h")
             message(FATAL_ERROR
                 "DVMDB requires MODEL A3 (MapAnnotation/MapAnnotationLayer). "
-                "Update external/AOWIS-SERVER-MODEL before building.")
+                "Update external/AOWIS-MODEL before building.")
         endif()
         file(STRINGS
             "${AOWIS_DVMDB_MODEL_SOURCE_DIR}/include/aowis/model/hydraulic/network_hydraulic_distribution.h"

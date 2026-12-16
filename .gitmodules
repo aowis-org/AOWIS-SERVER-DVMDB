@@ -1,4 +1,4 @@
-[submodule "external/AOWIS-SERVER-MODEL"]
-	path = external/AOWIS-SERVER-MODEL
-	url = https://github.com/aowis-org/AOWIS-SERVER-MODEL.git
+[submodule "external/AOWIS-MODEL"]
+	path = external/AOWIS-MODEL
+	url = https://github.com/aowis-org/AOWIS-MODEL.git
 	branch = main

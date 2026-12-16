@@ -6,7 +6,7 @@
 #include <string_view>
 
 // A MODEL format-2 compatible hydraulic edit frame used by native-only storage tests;
-// production encoding/decoding remains exclusively in AOWIS-SERVER-MODEL.
+// production encoding/decoding remains exclusively in AOWIS-MODEL.
 namespace aowis::dvmdb::test {
 // One entity edit with explicit before/after images (both present: an
 // in-place modification), keyed by the entity's 16 UUID bytes.

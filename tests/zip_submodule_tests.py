@@ -40,20 +40,20 @@ def assert_members(archive: Path, project_name: str) -> None:
     expected = {
         "src/root.cpp": "root\n",
         "docs/untracked.txt": "new project file\n",
-        "external/AOWIS-SERVER-MODEL/src/model.cpp": "modified model\n",
-        "external/AOWIS-SERVER-MODEL/src/new.cpp": "new model file\n",
-        "external/AOWIS-SERVER-MODEL/.hidden": "hidden file\n",
-        "external/AOWIS-SERVER-MODEL/deps/nested/include/nested.h": "nested source\n",
-        "external/AOWIS-SERVER-MODEL/deps/nested/fresh.txt": "nested untracked\n",
+        "external/AOWIS-MODEL/src/model.cpp": "modified model\n",
+        "external/AOWIS-MODEL/src/new.cpp": "new model file\n",
+        "external/AOWIS-MODEL/.hidden": "hidden file\n",
+        "external/AOWIS-MODEL/deps/nested/include/nested.h": "nested source\n",
+        "external/AOWIS-MODEL/deps/nested/fresh.txt": "nested untracked\n",
         "external/EXTRA/extra.txt": "second submodule\n",
     }
     excluded = {
         ".env",
         "aowis-dvmdb-data/catalogue.lock",
-        "external/AOWIS-SERVER-MODEL/.env",
-        "external/AOWIS-SERVER-MODEL/secret.key",
-        "external/AOWIS-SERVER-MODEL/ignored.o",
-        "external/AOWIS-SERVER-MODEL/deps/nested/cert.pem",
+        "external/AOWIS-MODEL/.env",
+        "external/AOWIS-MODEL/secret.key",
+        "external/AOWIS-MODEL/ignored.o",
+        "external/AOWIS-MODEL/deps/nested/cert.pem",
     }
     with zipfile.ZipFile(archive) as package:
         names = set(package.namelist())
@@ -105,13 +105,13 @@ def main() -> None:
         write(project / ".gitignore", "ignored-build/\n")
         (project / "tools").mkdir()
         shutil.copy2(args.script, project / "tools/zip_dvmdb.sh")
-        add_submodule(project, model, "external/AOWIS-SERVER-MODEL")
+        add_submodule(project, model, "external/AOWIS-MODEL")
         add_submodule(project, extra, "external/EXTRA")
         commit(project)
         run("git", "-C", str(project), "-c", "protocol.file.allow=always",
             "submodule", "update", "--init", "--recursive")
 
-        checkout = project / "external/AOWIS-SERVER-MODEL"
+        checkout = project / "external/AOWIS-MODEL"
         write(checkout / "src/model.cpp", "modified model\n")
         write(checkout / "src/new.cpp", "new model file\n")
         write(checkout / "ignored.o", "ignored\n")

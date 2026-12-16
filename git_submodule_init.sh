@@ -7,8 +7,8 @@ if [[ $# -ne 0 ]]; then
     exit 2
 fi
 
-model_path='external/AOWIS-SERVER-MODEL'
-model_url="$(git config -f .gitmodules --get 'submodule.external/AOWIS-SERVER-MODEL.url' || true)"
+model_path='external/AOWIS-MODEL'
+model_url="$(git config -f .gitmodules --get 'submodule.external/AOWIS-MODEL.url' || true)"
 if [[ -z "$model_url" ]]; then
     printf 'Missing Model URL in .gitmodules\n' >&2
     exit 1

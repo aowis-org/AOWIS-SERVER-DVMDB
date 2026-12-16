@@ -71,12 +71,12 @@ See [documentation](docs/README.md),
 ## Quick start
 
 The committed `.gitmodules` uses the canonical HTTPS URL for
-`AOWIS-SERVER-MODEL`, so public clones do not depend on anyone's SSH host
+`AOWIS-MODEL`, so public clones do not depend on anyone's SSH host
 aliases. If your developer workstation uses the local `github-aowis` SSH
 alias, configure an **untracked, machine-local** Git URL rewrite once:
 
 ```bash
-git config --global 'url.git@github-aowis:aowis-org/AOWIS-SERVER-MODEL.git.insteadOf' 'https://github.com/aowis-org/AOWIS-SERVER-MODEL.git'
+git config --global 'url.git@github-aowis:aowis-org/AOWIS-MODEL.git.insteadOf' 'https://github.com/aowis-org/AOWIS-MODEL.git'
 ```
 
 This rewrite applies only to the MODEL repository URL. It is kept in your
@@ -87,7 +87,7 @@ Existing checkouts can synchronize the public submodule URL using
 for network access.
 
 ```bash
-./git_submodule_init.sh        # once: initialize the AOWIS-SERVER-MODEL submodule
+./git_submodule_init.sh        # once: initialize the AOWIS-MODEL submodule
 ./compile_linux.sh             # build Release and start the server in the foreground
 ```
 
@@ -167,7 +167,7 @@ binary.
 | `tests/` | CTest suites, fault-injection and durability drills |
 | `benchmarks/` | storage, hydraulic and replication benchmarks |
 | `deploy/` | production INI, systemd unit, optional nginx TLS proxy |
-| `external/` | `AOWIS-SERVER-MODEL` (model types and canonical codec), vendored cpp-httplib |
+| `external/` | `AOWIS-MODEL` (model types and canonical codec), vendored cpp-httplib |
 
 ## Using the library
 

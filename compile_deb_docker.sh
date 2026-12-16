@@ -82,7 +82,7 @@ if [[ ! "$revision" =~ ^[1-9][0-9]*$ ]]; then
     exit 2
 fi
 
-if [[ ! -f "$project_root/external/AOWIS-SERVER-MODEL/CMakeLists.txt" ]]; then
+if [[ ! -f "$project_root/external/AOWIS-MODEL/CMakeLists.txt" ]]; then
     echo 'Error: missing MODEL submodule; run ./git_submodule_init.sh first.' >&2
     exit 1
 fi

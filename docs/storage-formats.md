@@ -332,7 +332,7 @@ renames to `.deleting-<uuidv7>` before deleting. Behaviour:
 
 ### MODEL edit frame (`AOWE`)
 
-Owned by AOWIS-SERVER-MODEL (`model_edit_transaction.cpp`); DVMDB checks the
+Owned by AOWIS-MODEL (`model_edit_transaction.cpp`); DVMDB checks the
 framing: `AOWE` `0x02` (5), payload length (u32), payload, SHA-256 of the
 payload (32). The payload starts with the transaction UUIDv7, which is the
 event's identity. MODEL format 2 additionally encodes a mandatory owning-layer

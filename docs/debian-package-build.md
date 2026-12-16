@@ -9,7 +9,7 @@ install Qt, OpenSSL or Debian packaging tools on the host.
 ## Build on the development host
 
 Prerequisites: Docker and access to its daemon, network access to Debian's
-package repositories on first use, and an initialized `external/AOWIS-SERVER-MODEL`
+package repositories on first use, and an initialized `external/AOWIS-MODEL`
 submodule (`./git_submodule_init.sh`). Docker access is privileged: only run
 trusted source code. From the DVMDB repository root:
 

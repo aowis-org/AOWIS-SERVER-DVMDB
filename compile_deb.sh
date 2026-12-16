@@ -172,7 +172,7 @@ fi
 
 require_build_tools
 
-if [[ ! -f "$project_directory/external/AOWIS-SERVER-MODEL/CMakeLists.txt" ]]; then
+if [[ ! -f "$project_directory/external/AOWIS-MODEL/CMakeLists.txt" ]]; then
     printf '%s\n' 'Error: missing MODEL submodule; run ./git_submodule_init.sh first.' >&2
     exit 1
 fi
