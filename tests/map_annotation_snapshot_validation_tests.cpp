@@ -556,6 +556,24 @@ void testLinkAnchors() {
                 std::vector<db::Key>{key(note.anchor->entity_uuid)},
                 "link annotation reference must exactly match its target");
     }
+    MapAnnotation raised = pipeNote;
+    raised.style.height_above_ground_m = 12.5;
+    const Records raisedOnly = edited(attached, {edit(pipeNote, raised)});
+    agree(attached, raisedOnly, true, false, "height-only flag edit");
+    require(difference(attached, raisedOnly).size() == 1 &&
+            attached.at(key(pipeNote.uuid)).references == raisedOnly.at(key(pipeNote.uuid)).references,
+            "height-only edit must not change native attachment references or membership");
+    const auto raisedLayer = ann::loadAnnotationLayer(engineeringView(raisedOnly).get, uuid(301));
+    require(raisedLayer && raisedLayer->annotations.size() == 3, "raised flag layer loads");
+    bool foundRaised = false;
+    for (const MapAnnotation& note : raisedLayer->annotations)
+        if (note.uuid == raised.uuid)
+            foundRaised = note.style.height_above_ground_m == 12.5 &&
+                          note.anchor && note.anchor->link_fraction == 0.25;
+    require(foundRaised, "stored flag height and unchanged attachment round-trip");
+    require(difference(attached, edited(raisedOnly, {edit(raised, pipeNote)})).empty(),
+            "height inverse restores original native bytes");
+
     MapAnnotation moved = pipeNote;
     moved.anchor->link_fraction = 0.75;
     moved.position_wgs84.longitude_deg = 14.5;
