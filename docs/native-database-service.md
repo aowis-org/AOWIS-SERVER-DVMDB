@@ -72,6 +72,7 @@ instead sets `[server] bind=0.0.0.0` (all IPv4 interfaces), port 8755.
 | `[server] port` | `-p`, `--port` | `8755` | 1–65535 |
 | `[server] worker_threads` | `--worker-threads` | `8` | 1–256 HTTP workers; up to 16 queued connections per worker, further ones are closed |
 | `[server] max_pending_per_project` | `--max-pending-per-project` | half the workers | 1–workers; operations of one project that may run or wait; beyond that 503 `busy` |
+| `[cors] allowed_origins` | `--cors-allow-origin` (repeatable) | none | exact browser GUI origin allowlist (comma-separated in INI); CLI replaces the INI list |
 | `[storage] root` | `-d`, `--data-root` | see above | storage root |
 | `[storage] max_internal_scratch_mib` | `--max-internal-scratch-mib` | `1024` | 1–16384; process-wide cap on import/export/verification scratch; beyond that 503 `scratch_busy` |
 | `[sync] max_transfer_mib` | `--sync-max-mib` | `32` | 1–256; largest bundle upload or download |
@@ -81,6 +82,70 @@ instead sets `[server] bind=0.0.0.0` (all IPv4 interfaces), port 8755.
 | `[logging] file` | `--log-file` | stderr | append diagnostics to a file |
 
 Invalid values stop the server with exit code 2.
+
+### Browser GUI access (CORS)
+
+A WebAssembly Controller is a browser application. If its URL differs from
+the DVMDB endpoint in scheme, hostname or port, browser CORS rules apply.
+Configure the **GUI's origin**, not the database URL, on each DVMDB server
+that should be accessible from that GUI:
+
+```ini
+[cors]
+allowed_origins=https://controller.example.org,https://operator.example.org
+```
+
+Use the origin exactly as the browser serializes it: lowercase HTTP(S)
+scheme and host, optional non-default port, no path or trailing slash.
+Wildcard, opaque (`null`), duplicate and malformed entries are rejected
+at startup. An empty list (the default) permits native HTTP clients without
+an Origin header, but rejects requests carrying an Origin header, including
+otherwise same-origin browser writes. Explicitly list each authorized GUI
+origin even when a reverse proxy serves both GUI and API under one origin.
+Restart the DVMDB service after editing its INI. Repeated
+`--cors-allow-origin ORIGIN` options on the executable replace the INI list.
+For a checkout, the INI read by `./compile_linux.sh` is
+`aowis-server-dvmdb.ini` in the repository root; the packaged systemd units
+read `/etc/aowis/aowis-server-dvmdb.ini`.
+
+The service rejects a non-allowlisted Origin **before routing**, not merely
+by omitting response headers, so cross-origin simple writes cannot reach
+the storage handlers. Allowed origins receive exact
+`Access-Control-Allow-Origin` and `Vary: Origin` on successful and error
+responses. OPTIONS preflight accepts GET, HEAD, POST and PATCH in the
+DVMDB API namespace, with explicit JSON/transfer headers (including AOWIS
+repository identity and expected-head headers). Bundle response headers
+and Retry-After are exposed to browser clients. Preflight permissions are
+cached for up to 300 seconds; every actual request is still checked.
+No wildcard or cookie-credential CORS permission is issued.
+Authorization is permitted as a request header for future bearer-token
+integration, but the server does not validate tokens yet.
+
+Verify the deployed URL with the actual GUI origin:
+
+```bash
+curl -i -H 'Origin: https://controller.example.org' \
+  https://dvmdb.example.org:8443/dvmdb/v1/repository
+curl -i -X OPTIONS \
+  -H 'Origin: https://controller.example.org' \
+  -H 'Access-Control-Request-Method: POST' \
+  -H 'Access-Control-Request-Headers: content-type,x-aowis-expected-repository-id' \
+  https://dvmdb.example.org:8443/dvmdb/v1/projects
+```
+
+Expect 200 and 204 respectively, both with the exact allow-origin header;
+an unlisted Origin must receive 403 without the allow-origin header.
+
+**Deployment boundary:** CORS is not authentication or authorization.
+Native clients can omit or forge Origin. The allowlist does not make an
+unauthenticated writable repository safe for public access, nor is it a
+complete CSRF or DNS-rebinding defense. For production, serve both GUI and
+database endpoint over trusted HTTPS (using TLS termination for DVMDB),
+restrict backend reachability and enforce authentication/authorization at the
+deployment boundary until DVMDB has native access control. Preserve the
+Origin header through the reverse proxy; let DVMDB answer OPTIONS and do
+not independently add CORS headers. Browser mixed-content and local-network
+access restrictions are separate from CORS and must also be respected.
 
 ### Request limits
 
@@ -131,6 +196,7 @@ Every error response is `{"error": {"code", "message"}}`:
 | Status | `code` | Cause |
 |---|---|---|
 | 400 | `invalid_request` | malformed or unknown fields, invalid UUIDs or names, validation failure |
+| 403 | `cors_forbidden` | untrusted browser origin or unsupported preflight |
 | 404 | `not_found` | unknown project, branch, revision, draft, network or route |
 | 409 | `conflict` | stale expected HEAD, generation, lease or token; ID reused for something else; divergent import |
 | 409 | (merge body) | a merge with unresolved conflicts returns the merge result with status 409 |

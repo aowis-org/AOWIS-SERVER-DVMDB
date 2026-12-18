@@ -1,5 +1,6 @@
 #pragma once
 
+#include "aowis/dvmdb/browser_cors.h"
 #include "aowis/dvmdb/project_service.h"
 #include "aowis/dvmdb/transfer_staging_budget.h"
 
@@ -26,5 +27,6 @@ constexpr std::size_t maxJsonModelBytes = 8U * 1024U * 1024U;   // network saves
 void registerRoutes(httplib::Server& server, ProjectService& service,
                     BundleLimits transferLimits = BundleLimits{32ULL * 1024ULL * 1024ULL,
                                                                100000ULL, 8ULL * 1024ULL * 1024ULL},
-                    std::shared_ptr<TransferStagingBudget> stagingBudget = nullptr);
+                    std::shared_ptr<TransferStagingBudget> stagingBudget = nullptr,
+                    BrowserOrigins browserOrigins = {});
 } // namespace aowis::dvmdb::http

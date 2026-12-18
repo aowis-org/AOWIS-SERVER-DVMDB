@@ -787,7 +787,7 @@ if(AOWIS_DVMDB_WITH_HTTP_SERVER)
     target_include_directories(aowis-cpp-httplib SYSTEM INTERFACE
         "${CMAKE_CURRENT_SOURCE_DIR}/external/cpp-httplib")
     target_link_libraries(aowis-cpp-httplib INTERFACE Threads::Threads)
-    add_library(aowis-dvmdb-http STATIC src/dvmdb_http_routes.cpp)
+    add_library(aowis-dvmdb-http STATIC src/dvmdb_http_routes.cpp src/browser_cors.cpp)
     target_compile_features(aowis-dvmdb-http PUBLIC cxx_std_20)
     target_include_directories(aowis-dvmdb-http PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
     if(NOT AOWIS_DVMDB_WITH_MODEL_CODEC)
@@ -818,6 +818,11 @@ if(AOWIS_DVMDB_WITH_HTTP_SERVER)
     add_executable(aowis-server-dvmdb tools/aowis_server_dvmdb.cpp)
     target_link_libraries(aowis-server-dvmdb PRIVATE aowis-dvmdb-http)
     if(BUILD_TESTING)
+        add_executable(aowis-dvmdb-browser-cors-tests tests/browser_cors_tests.cpp)
+        target_link_libraries(aowis-dvmdb-browser-cors-tests PRIVATE aowis-dvmdb-http)
+        add_test(NAME aowis-dvmdb-browser-cors-tests COMMAND aowis-dvmdb-browser-cors-tests)
+        set_tests_properties(aowis-dvmdb-browser-cors-tests PROPERTIES LABELS "aowis;http" TIMEOUT 30)
+        add_dependencies(aowis-dvmdb-tests aowis-dvmdb-browser-cors-tests)
         add_executable(aowis-dvmdb-http-tests tests/native_http_tests.cpp)
         target_link_libraries(aowis-dvmdb-http-tests PRIVATE aowis-dvmdb-http)
         target_include_directories(aowis-dvmdb-http-tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/model-fingerprint")
@@ -825,6 +830,12 @@ if(AOWIS_DVMDB_WITH_HTTP_SERVER)
         # Real-server validation of HTTP readiness, the XDG default,
         # automatic legacy-root reuse and explicit CLI/INI overrides.
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            add_test(NAME aowis-dvmdb-server-browser-cors-tests
+                COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/server_browser_cors_tests.py"
+                    --server "$<TARGET_FILE:aowis-server-dvmdb>")
+            set_tests_properties(aowis-dvmdb-server-browser-cors-tests PROPERTIES
+                LABELS "aowis;http;integration" TIMEOUT 75)
             add_test(NAME aowis-dvmdb-default-data-root-tests
                 COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/server_default_data_root_tests.py"

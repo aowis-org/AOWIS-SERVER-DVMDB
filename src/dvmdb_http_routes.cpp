@@ -2303,7 +2303,9 @@ QJsonObject historyActionJson(const WorkingCopyEvent& event, bool includeFrame) 
 
 void registerRoutes(httplib::Server& server, ProjectService& service,
                     BundleLimits transferLimits,
-                    std::shared_ptr<TransferStagingBudget> stagingBudget) {
+                    std::shared_ptr<TransferStagingBudget> stagingBudget,
+                    BrowserOrigins browserOrigins) {
+    configureBrowserCors(server, std::move(browserOrigins));
     // Standalone library integrations have a bounded default even when they
     // use the three-argument API. The production executable configures this.
     if (!stagingBudget) {

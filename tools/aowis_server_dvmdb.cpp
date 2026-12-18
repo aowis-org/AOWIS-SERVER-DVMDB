@@ -9,6 +9,7 @@
 #include <QFileInfo>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QStringList>
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -111,6 +112,9 @@ int main(int argc, char** argv) {
     const QCommandLineOption workers("worker-threads", "HTTP worker threads (1..256)", "count");
     const QCommandLineOption pending("max-pending-per-project",
         "Operations per project that may wait or run (1..worker threads, default half of them)", "count");
+    const QCommandLineOption corsOrigin("cors-allow-origin",
+        "Allow an exact browser GUI origin (repeatable; overrides INI allowlist)", "origin");
+    parser.addOption(corsOrigin);
     parser.addOption(config);
     parser.addOption(bind);
     parser.addOption(port);
@@ -143,6 +147,24 @@ int main(int argc, char** argv) {
             settings.value("server/worker_threads", 8).toString();
         const QString pendingValue = parser.isSet(pending) ? parser.value(pending) :
             settings.value("server/max_pending_per_project", "").toString();
+        QStringList configuredOrigins = parser.isSet(corsOrigin) ? parser.values(corsOrigin) :
+            settings.value("cors/allowed_origins").toStringList();
+        if (!parser.isSet(corsOrigin) && configuredOrigins.size() == 1 &&
+            configuredOrigins.front().isEmpty())
+            configuredOrigins.clear();
+        aowis::dvmdb::http::BrowserOrigins browserOrigins;
+        for (const QString& origin : configuredOrigins)
+            browserOrigins.push_back(origin.trimmed().toStdString());
+        try {
+            aowis::dvmdb::http::validateBrowserOrigins(browserOrigins);
+        } catch (const std::invalid_argument& error) {
+            std::cerr << error.what() << '\n';
+            return 2;
+        }
+        if (settings.status() != QSettings::NoError) {
+            std::cerr << "Unable to read server INI configuration\n";
+            return 2;
+        }
         // Keep existing checkout-local databases usable without requiring a
         // command-line override.  Only fresh, unconfigured installations use
         // the user-data default.  Explicit CLI/INI roots always win.
@@ -262,7 +284,8 @@ int main(int argc, char** argv) {
         std::shared_ptr<aowis::dvmdb::http::TransferStagingBudget> stagingBudget =
             std::make_shared<aowis::dvmdb::http::TransferStagingBudget>(
                 static_cast<std::uint64_t>(inflight) * 1024ULL * 1024ULL);
-        aowis::dvmdb::http::registerRoutes(server, service, limits, stagingBudget);
+        aowis::dvmdb::http::registerRoutes(server, service, limits, stagingBudget, browserOrigins);
+        std::cout << "DVMDB allowed browser origins: " << browserOrigins.size() << std::endl;
         if (!server.bind_to_port(address, static_cast<int>(requestedPort))) {
             std::cerr << "Unable to bind HTTP listener on " << address << ':' << requestedPort
                       << ": " << std::strerror(errno) << '\n';
